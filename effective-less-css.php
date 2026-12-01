@@ -3,7 +3,8 @@
 Plugin Name: Effective LessCSS
 Plugin URI: 
 Description: 
-Version: 1.3.1
+Version: 2.0.0
+Requires PHP: 8.1
 Author: Daniel Loughmiller / Effect Web Agency
 Author URI: 
 Text Domain: 
@@ -20,6 +21,7 @@ define('EFFECTIVE_LESS_CSS_URL', plugins_url('', __FILE__));
 class EffectiveLessCSSPlugin extends EffectiveLessCSS\EffectivePlugin
 {
     const field_prefix = 'effective_less_css_';
+    const nonce_action = 'effective_less_css_save';
 
     var $alert_compile_error = false;
     var $alert_updated = false;
@@ -32,11 +34,14 @@ class EffectiveLessCSSPlugin extends EffectiveLessCSS\EffectivePlugin
         add_action('plugins_loaded', array(&$this, 'plugins_loaded'));
 
         add_action("wp_ajax_elc_save_less", array(&$this,"ajax_elc_save_less"));
-        add_action("wp_ajax_nopriv_elc_save_less", array(&$this,"ajax_elc_save_less"));
     }
 
     function ajax_elc_save_less() {
-        $this->setContent(stripslashes($_REQUEST['content']));
+        check_ajax_referer(self::nonce_action);
+        if (!current_user_can('manage_options'))
+            wp_die(-1, 403);
+
+        $this->setContent(stripslashes($_POST['content'] ?? ''));
         $this->alert_updated=true;
 
         $this->admin_notices();
@@ -100,8 +105,9 @@ class EffectiveLessCSSPlugin extends EffectiveLessCSS\EffectivePlugin
 
     public function onInit()
     {
-        if (!empty($_REQUEST['effective_less_css_save']) && current_user_can('manage_options')) {
-            $this->setContent(stripslashes($_REQUEST['effective_less_css_textarea']));
+        if (!empty($_POST['effective_less_css_save']) && current_user_can('manage_options')) {
+            check_admin_referer(self::nonce_action);
+            $this->setContent(stripslashes($_POST['effective_less_css_textarea'] ?? ''));
             $this->alert_updated=true;
         }
     }

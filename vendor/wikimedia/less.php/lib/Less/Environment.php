@@ -1,166 +1,224 @@
 <?php
-
-
 /**
- * Environment
- *
- * @package Less
- * @subpackage environment
+ * @private
  */
-class Less_Environment{
+class Less_Environment {
 
-	//public $paths = array();				// option - unmodified - paths to search for imports on
-	//public static $files = array();		// list of files that have been imported, used for import-once
-	//public $rootpath;						// option - rootpath to append to URL's
-	//public static $strictImports = null;	// option -
-	//public $insecure;						// option - whether to allow imports from insecure ssl hosts
-	//public $processImports;				// option - whether to process imports. if false then imports will not be imported
-	//public $javascriptEnabled;			// option - whether JavaScript is enabled. if undefined, defaults to true
-	//public $useFileCache;					// browser only - whether to use the per file session cache
-	public $currentFileInfo;				// information about the current file - for error reporting and importing and making urls relative etc.
+	/**
+	 * Information about the current file - for error reporting and importing and making urls relative etc.
+	 *
+	 * - rootpath: rootpath to append to URLs
+	 *
+	 * @var array|null
+	 */
+	public $currentFileInfo;
 
-	public $importMultiple = false; 		// whether we are currently importing multiple copies
-
+	/** @var bool Whether we are currently importing multiple copies */
+	public $importMultiple = false;
 
 	/**
 	 * @var array
 	 */
-	public $frames = array();
+	public $frames = [];
+	/** @var array */
+	public $importantScope = [];
+	/** @var bool */
+	public $inCalc = false;
+	/** @var bool */
+	public $mathOn = true;
+
+	/** @var true[] */
+	private $calcStack = [];
+
+	/** @var Less_Tree_Media[] */
+	public $mediaBlocks = [];
+	/** @var Less_Tree_Media[] */
+	public $mediaPath = [];
+
+	/** @var string[] */
+	public $imports = [];
 
 	/**
-	 * @var array
+	 * This is the equivalent of `importVisitor.onceFileDetectionMap`
+	 * as used by the dynamic `importNode.skip` function.
+	 *
+	 * @see less-2.5.3.js#ImportVisitor.prototype.onImported
+	 * @var array<string,true>
 	 */
-	public $mediaBlocks = array();
+	public $importVisitorOnceMap = [];
 
-	/**
-	 * @var array
-	 */
-	public $mediaPath = array();
-
-	public static $parensStack = 0;
-
+	/** @var int */
 	public static $tabLevel = 0;
 
+	/** @var bool */
 	public static $lastRule = false;
 
-	public static $_outputMap;
+	/** @var array<string,true> */
+	public static $_noSpaceCombinators;
 
+	/** @var int */
 	public static $mixin_stack = 0;
+
+	/** @var int */
+	public $math = self::MATH_PARENS_DIVISION;
+
+	/** @var true[] */
+	public $parensStack = [];
+
+	public const MATH_ALWAYS = 0;
+	public const MATH_PARENS_DIVISION = 1;
+	public const MATH_PARENS = 2;
 
 	/**
 	 * @var array
 	 */
-	public $functions = array();
+	public $functions = [];
 
-
-	public function Init(){
-
-		self::$parensStack = 0;
+	public function Init() {
 		self::$tabLevel = 0;
 		self::$lastRule = false;
 		self::$mixin_stack = 0;
 
-		if( Less_Parser::$options['compress'] ){
-
-			Less_Environment::$_outputMap = array(
-				','	=> ',',
-				': ' => ':',
-				''  => '',
-				' ' => ' ',
-				':' => ' :',
-				'+' => '+',
-				'~' => '~',
-				'>' => '>',
-				'|' => '|',
-		        '^' => '^',
-		        '^^' => '^^'
-			);
-
-		}else{
-
-			Less_Environment::$_outputMap = array(
-				','	=> ', ',
-				': ' => ': ',
-				''  => '',
-				' ' => ' ',
-				':' => ' :',
-				'+' => ' + ',
-				'~' => ' ~ ',
-				'>' => ' > ',
-				'|' => '|',
-		        '^' => ' ^ ',
-		        '^^' => ' ^^ '
-			);
-
-		}
+		self::$_noSpaceCombinators = [
+			'' => true,
+			' ' => true,
+			'|' => true
+		];
 	}
 
+	/**
+	 * @param string $file
+	 * @return void
+	 */
+	public function addParsedFile( $file ) {
+		$this->imports[] = $file;
+	}
 
-	public function copyEvalEnv($frames = array() ){
-		$new_env = new Less_Environment();
-		$new_env->frames = $frames;
+	public function clone() {
+		$new_env = clone $this;
+		// NOTE: Match JavaScript by-ref behaviour for arrays
+		$new_env->imports =& $this->imports;
+		$new_env->importVisitorOnceMap =& $this->importVisitorOnceMap;
 		return $new_env;
 	}
 
-
-	public static function isMathOn(){
-		return !Less_Parser::$options['strictMath'] || Less_Environment::$parensStack;
+	/**
+	 * @param string $file
+	 * @return bool
+	 */
+	public function isFileParsed( $file ) {
+		return in_array( $file, $this->imports );
 	}
 
-	public static function isPathRelative($path){
-		return !preg_match('/^(?:[a-z-]+:|\/)/',$path);
+	public function copyEvalEnv( $frames = [] ) {
+		$new_env = new self();
+		$new_env->frames = $frames;
+		$new_env->importantScope = $this->importantScope;
+		$new_env->math = $this->math;
+		return $new_env;
 	}
 
+	/**
+	 * @return bool
+	 * @see less-3.13.1.js#Eval.prototype.isMathOn
+	 */
+	public function isMathOn( $op = "" ) {
+		if ( !$this->mathOn ) {
+			return false;
+		}
+		if ( $op === '/' && $this->math !== $this::MATH_ALWAYS && !$this->parensStack ) {
+			return false;
+		}
+
+		if ( $this->math > $this::MATH_PARENS_DIVISION ) {
+			return (bool)$this->parensStack;
+		}
+		return true;
+	}
+
+	/**
+	 * @see less-3.13.1.js#Eval.prototype.inParenthesis
+	 */
+	public function inParenthesis() {
+		// Optimization: We don't need undefined/null, always have an array
+		$this->parensStack[] = true;
+	}
+
+	/**
+	 * @see less-3.13.1.js#Eval.prototype.inParenthesis
+	 */
+	public function outOfParenthesis() {
+		array_pop( $this->parensStack );
+	}
+
+	/**
+	 * @param string $path
+	 * @return bool
+	 * @see less-2.5.3.js#Eval.isPathRelative
+	 */
+	public static function isPathRelative( $path ) {
+		return !preg_match( '/^(?:[a-z-]+:|\/|#)/', $path );
+	}
+
+	public function enterCalc() {
+		$this->calcStack[] = true;
+		$this->inCalc = true;
+	}
+
+	public function exitCalc() {
+		array_pop( $this->calcStack );
+		if ( !$this->calcStack ) {
+			$this->inCalc = false;
+		}
+	}
 
 	/**
 	 * Canonicalize a path by resolving references to '/./', '/../'
 	 * Does not remove leading "../"
-	 * @param string path or url
+	 * @param string $path or url
 	 * @return string Canonicalized path
-	 *
 	 */
-	public static function normalizePath($path){
+	public static function normalizePath( $path ) {
+		$segments = explode( '/', $path );
+		$segments = array_reverse( $segments );
 
-		$segments = explode('/',$path);
-		$segments = array_reverse($segments);
-
-		$path = array();
+		$path = [];
 		$path_len = 0;
 
-		while( $segments ){
-			$segment = array_pop($segments);
-			switch( $segment ) {
+		while ( $segments ) {
+			$segment = array_pop( $segments );
+			switch ( $segment ) {
 
 				case '.':
-				break;
+					break;
 
 				case '..':
-					if( !$path_len || ( $path[$path_len-1] === '..') ){
+					// @phan-suppress-next-line PhanTypeInvalidDimOffset False positive
+					if ( !$path_len || ( $path[$path_len - 1] === '..' ) ) {
 						$path[] = $segment;
 						$path_len++;
-					}else{
-						array_pop($path);
+					} else {
+						array_pop( $path );
 						$path_len--;
 					}
-				break;
+					break;
 
 				default:
 					$path[] = $segment;
 					$path_len++;
-				break;
+					break;
 			}
 		}
 
-		return implode('/',$path);
+		return implode( '/', $path );
 	}
 
-
-	public function unshiftFrame($frame){
-		array_unshift($this->frames, $frame);
+	public function unshiftFrame( $frame ) {
+		array_unshift( $this->frames, $frame );
 	}
 
-	public function shiftFrame(){
-		return array_shift($this->frames);
+	public function shiftFrame() {
+		return array_shift( $this->frames );
 	}
 
 }

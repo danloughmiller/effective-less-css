@@ -5,6 +5,6 @@ Tags:
 Requires at least: 4.7
 Tested up to: 5.4
 Stable tag: 4.3
-Requires PHP: 7.0
+Requires PHP: 8.1
 License: MIT
 License URI: 

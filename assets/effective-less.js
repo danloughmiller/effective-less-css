@@ -41,11 +41,16 @@ function elc_save_ajax()
         url : elessjs.ajax_url,
         data: {
             'action': 'elc_save_less',
+            '_wpnonce': jQuery('#effective_less_editor_form [name="_wpnonce"]').val(),
             'content': textarea.val()
         },
         success: function(response)
         {
             jQuery('.elc_notices').html(response);
+        },
+        error: function(xhr)
+        {
+            jQuery('.elc_notices').html('<div class="notice notice-error"><p>LessCSS was not saved (HTTP ' + xhr.status + '). Copy your changes, reload the page and try again.</p></div>');
         }
     });
 }

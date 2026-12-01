@@ -1,3 +1,12 @@
+#2.0.0
+- Security: saving now requires a logged-in administrator and a valid nonce; the unauthenticated AJAX save endpoint has been removed
+- Security: saved LESS is escaped when output in the editor
+- Updated less.php compiler from 3.0.0 to 5.5.1
+- Breaking: requires PHP 8.1 or newer
+- Breaking: division is only evaluated inside parentheses, e.g. `(@width / 2)`
+- Updated plugin-update-checker to 4.13
+- Release workflow no longer depends on retired GitHub Actions
+
 #1.3
 - Saving is now handled via ajax
 

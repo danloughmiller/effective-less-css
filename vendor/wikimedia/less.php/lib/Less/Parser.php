@@ -1,67 +1,102 @@
 <?php
 
-require_once( dirname(__FILE__).'/Cache.php');
-
 /**
- * Class for parsing and compiling less files into css
- *
- * @package Less
- * @subpackage parser
- *
+ * Parse and compile Less files into CSS
  */
-class Less_Parser{
-
+class Less_Parser {
 
 	/**
 	 * Default parser options
+	 * @var array<string,mixed>
 	 */
-	public static $default_options = array(
-		'compress'				=> false,			// option - whether to compress
-		'strictUnits'			=> false,			// whether units need to evaluate correctly
-		'strictMath'			=> false,			// whether math has to be within parenthesis
-		'relativeUrls'			=> true,			// option - whether to adjust URL's to be relative
-		'urlArgs'				=> '',				// whether to add args into url tokens
-		'numPrecision'			=> 8,
+	public static $default_options = [
+		// whether to compress
+		'compress' => false,
+		// whether units need to evaluate correctly
+		'strictUnits' => false,
+		// How to process math
+		//
+		//   always           - eagerly try to solve all operations
+		//   parens-division  - require parens for division "/"
+		//   parens | strict  - require parens for all operations
+		//
+		// NOTE: We use the default of Less.js 4.0 (parens-division)
+		//       instead of Less.js 3.13 (always).
+		'math' => 'parens-division',
+		// whether to adjust URL's to be relative
+		'relativeUrls' => true,
+		// whether to add args into url tokens
+		'urlArgs' => '',
+		'numPrecision' => 8,
 
-		'import_dirs'			=> array(),
-		'import_callback'		=> null,
-		'cache_dir'				=> null,
-		'cache_method'			=> 'php', 			// false, 'serialize', 'php', 'var_export', 'callback';
-		'cache_callback_get'	=> null,
-		'cache_callback_set'	=> null,
+		'import_dirs' => [],
 
-		'sourceMap'				=> false,			// whether to output a source map
-		'sourceMapBasepath'		=> null,
-		'sourceMapWriteTo'		=> null,
-		'sourceMapURL'			=> null,
+		/**
+		 * Set this to a directory to enable the incremental cache.
+		 *
+		 * It is recommended to use Less_Cache::Get() instead, which is much faster,
+		 * as it can skip compilation alltogether. Refer to API.md#incremental-cache
+		 * for more information.
+		 */
+		'cache_dir' => null,
+		'cache_incremental' => true,
+		// one of false, 'serialize', or 'callback'
+		'cache_method' => 'serialize',
+		'cache_callback_get' => null,
+		'cache_callback_set' => null,
 
-		'indentation' 			=> '  ',
+		// whether to output a source map
+		'sourceMap' => false,
+		'sourceMapBasepath' => null,
+		'sourceMapWriteTo' => null,
+		'sourceMapURL' => null,
 
-		'plugins'				=> array(),
+		'indentation' => '  ',
 
-	);
+		'plugins' => [],
+		'functions' => [],
 
-	public static $options = array();
+	];
 
+	/** @var array{compress:bool,strictUnits:bool,relativeUrls:bool,urlArgs:string,numPrecision:int,import_dirs:array,cache_dir:?string,cache_incremental:bool,indentation:string} */
+	public static $options = [];
 
-	private $input;					// Less input string
-	private $input_len;				// input string length
-	private $pos;					// current index in `input`
-	private $saveStack = array();	// holds state for backtracking
+	/** @var string Less input string */
+	private $input;
+	/** @var int input string length */
+	private $input_len;
+	/** @var int current index in `input` */
+	private $pos;
+	/** @var int[] holds state for backtracking */
+	private $saveStack = [];
+	/** @var int */
 	private $furthest;
-	private $mb_internal_encoding = ''; // for remember exists value of mbstring.internal_encoding
+
+	/** @var bool */
+	private $autoCommentAbsorb = true;
+	/**
+	 * @var array<array{index:int,text:string,isLineComment:bool}>
+	 */
+	private $commentStore = [];
 
 	/**
 	 * @var Less_Environment
 	 */
 	private $env;
 
-	protected $rules = array();
+	/** @var Less_Tree[] */
+	protected $rules = [];
 
-	private static $imports = array();
+	/**
+	 * Evaluated ruleset created by `getCss()`. Stored for potential use in `getVariables()`
+	 * @var Less_Tree[]|null
+	 */
+	private $cachedEvaldRules;
 
+	/** @var bool */
 	public static $has_extends = false;
 
+	/** @var int */
 	public static $next_id = 0;
 
 	/**
@@ -69,51 +104,38 @@ class Less_Parser{
 	 *
 	 * @var array
 	 */
-	public static $contentsMap = array();
-
+	public static $contentsMap = [];
 
 	/**
 	 * @param Less_Environment|array|null $env
 	 */
-	public function __construct( $env = null ){
-
+	public function __construct( $env = null ) {
 		// Top parser on an import tree must be sure there is one "env"
 		// which will then be passed around by reference.
-		if( $env instanceof Less_Environment ){
+		if ( $env instanceof Less_Environment ) {
 			$this->env = $env;
-		}else{
-			$this->SetOptions(Less_Parser::$default_options);
+		} else {
 			$this->Reset( $env );
 		}
 
-		// mbstring.func_overload > 1 bugfix
-		// The encoding value must be set for each source file,
-		// therefore, to conserve resources and improve the speed of this design is taken here
-		if (ini_get('mbstring.func_overload')) {
-			$this->mb_internal_encoding = ini_get('mbstring.internal_encoding');
-			@ini_set('mbstring.internal_encoding', 'ascii');
-		}
-
+		Less_Tree::$parse = $this;
 	}
-
 
 	/**
 	 * Reset the parser state completely
-	 *
 	 */
-	public function Reset( $options = null ){
-		$this->rules = array();
-		self::$imports = array();
+	public function Reset( $options = null ) {
+		$this->rules = [];
+		$this->cachedEvaldRules = null;
 		self::$has_extends = false;
-		self::$imports = array();
-		self::$contentsMap = array();
+		self::$contentsMap = [];
 
-		$this->env = new Less_Environment($options);
+		$this->env = new Less_Environment();
 
-		//set new options
-		if( is_array($options) ){
-			$this->SetOptions(Less_Parser::$default_options);
-			$this->SetOptions($options);
+		// set new options
+		$this->SetOptions( self::$default_options );
+		if ( is_array( $options ) ) {
+			$this->SetOptions( $options );
 		}
 
 		$this->env->Init();
@@ -121,175 +143,178 @@ class Less_Parser{
 
 	/**
 	 * Set one or more compiler options
-	 *  options: import_dirs, cache_dir, cache_method
-	 *
 	 */
-	public function SetOptions( $options ){
-		foreach($options as $option => $value){
-			$this->SetOption($option,$value);
+	public function SetOptions( $options ) {
+		foreach ( $options as $option => $value ) {
+			$this->SetOption( $option, $value );
 		}
 	}
 
 	/**
 	 * Set one compiler option
-	 *
 	 */
-	public function SetOption($option,$value){
+	public function SetOption( $option, $value ) {
+		switch ( $option ) {
+			case 'strictMath':
+				if ( $value ) {
+					$this->env->math = Less_Environment::MATH_PARENS;
+				} else {
+					$this->env->math = Less_Environment::MATH_ALWAYS;
+				}
+				break;
 
-		switch($option){
+			case 'math':
+				$value = strtolower( $value );
+				if ( $value === 'always' ) {
+					$this->env->math = Less_Environment::MATH_ALWAYS;
+				} elseif ( $value === 'parens-division' ) {
+					$this->env->math = Less_Environment::MATH_PARENS_DIVISION;
+				} elseif ( $value === 'parens' || $value === 'strict' ) {
+					$this->env->math = Less_Environment::MATH_PARENS;
+				}
+				return;
 
 			case 'import_dirs':
-				$this->SetImportDirs($value);
-			return;
+				$this->SetImportDirs( $value );
+				return;
 
 			case 'cache_dir':
-				if( is_string($value) ){
-					Less_Cache::SetCacheDir($value);
-					Less_Cache::CheckCacheDir();
+				if ( is_string( $value ) ) {
+					$value = Less_Cache::CheckCacheDir( $value );
 				}
-			return;
+				break;
+
+			case 'functions':
+				foreach ( $value as $key => $function ) {
+					$this->registerFunction( $key, $function );
+				}
+				return;
 		}
 
-		Less_Parser::$options[$option] = $value;
+		self::$options[$option] = $value;
 	}
 
 	/**
 	 * Registers a new custom function
 	 *
-	 * @param  string   $name     function name
-	 * @param  callable $callback callback
+	 * @param string $name function name
+	 * @param callable $callback callback
 	 */
-	public function registerFunction($name, $callback) {
+	public function registerFunction( $name, $callback ) {
 		$this->env->functions[$name] = $callback;
 	}
 
 	/**
 	 * Removed an already registered function
 	 *
-	 * @param  string $name function name
+	 * @param string $name function name
 	 */
-	public function unregisterFunction($name) {
-		if( isset($this->env->functions[$name]) )
-			unset($this->env->functions[$name]);
+	public function unregisterFunction( $name ) {
+		if ( isset( $this->env->functions[$name] ) ) {
+			unset( $this->env->functions[$name] );
+		}
 	}
-
 
 	/**
 	 * Get the current css buffer
 	 *
 	 * @return string
 	 */
-	public function getCss(){
+	public function getCss() {
+		$precision = ini_get( 'precision' );
+		@ini_set( 'precision', '16' );
+		$locale = setlocale( LC_NUMERIC, 0 );
+		setlocale( LC_NUMERIC, "C" );
 
-		$precision = ini_get('precision');
-		@ini_set('precision',16);
-		$locale = setlocale(LC_NUMERIC, 0);
-		setlocale(LC_NUMERIC, "C");
-
+		$css = '';
 		try {
-
-	 		$root = new Less_Tree_Ruleset(array(), $this->rules );
+			$root = new Less_Tree_Ruleset( null, $this->rules );
 			$root->root = true;
 			$root->firstRoot = true;
 
+			$importVisitor = new Less_ImportVisitor( $this->env );
+			$importVisitor->run( $root );
 
-			$this->PreVisitors($root);
+			$this->PreVisitors( $root );
 
 			self::$has_extends = false;
-			$evaldRoot = $root->compile($this->env);
+			$evaldRoot = $root->compile( $this->env );
 
+			$this->cachedEvaldRules = $evaldRoot->rules;
 
+			$this->PostVisitors( $evaldRoot );
 
-			$this->PostVisitors($evaldRoot);
-
-			if( Less_Parser::$options['sourceMap'] ){
-				$generator = new Less_SourceMap_Generator($evaldRoot, Less_Parser::$contentsMap, Less_Parser::$options );
+			if ( self::$options['sourceMap'] ) {
+				$generator = new Less_SourceMap_Generator( $evaldRoot, self::$contentsMap, self::$options );
 				// will also save file
 				// FIXME: should happen somewhere else?
 				$css = $generator->generateCSS();
-			}else{
+			} else {
 				$css = $evaldRoot->toCSS();
 			}
 
-			if( Less_Parser::$options['compress'] ){
-				$css = preg_replace('/(^(\s)+)|((\s)+$)/', '', $css);
+			if ( self::$options['compress'] ) {
+				$css = preg_replace( '/(^(\s)+)|((\s)+$)/', '', $css );
 			}
 
-		} catch (Exception $exc) {
+		} catch ( Exception $exc ) {
 			// Intentional fall-through so we can reset environment
 		}
 
-		//reset php settings
-		@ini_set('precision',$precision);
-		setlocale(LC_NUMERIC, $locale);
-
-		// If you previously defined $this->mb_internal_encoding
-		// is required to return the encoding as it was before
-		if ($this->mb_internal_encoding != '') {
-			@ini_set("mbstring.internal_encoding", $this->mb_internal_encoding);
-			$this->mb_internal_encoding = '';
-		}
+		// reset php settings
+		@ini_set( 'precision', $precision );
+		setlocale( LC_NUMERIC, $locale );
 
 		// Rethrow exception after we handled resetting the environment
-		if (!empty($exc)) {
+		if ( !empty( $exc ) ) {
+			if ( $exc instanceof Less_Exception_Parser ) {
+				$exc->getFinalMessage();
+			}
 			throw $exc;
 		}
 
 		return $css;
 	}
 
-	public function findValueOf($varName)
-	{
-		foreach($this->rules as $rule){
-			if(isset($rule->variable) && ($rule->variable == true) && (str_replace("@","",$rule->name) == $varName)){
-				return $this->getVariableValue($rule);
+	public function findValueOf( $varName ) {
+		$rules = $this->cachedEvaldRules ?? $this->rules;
+
+		foreach ( $rules as $rule ) {
+			// @phan-suppress-next-line PhanUndeclaredProperty
+			if ( isset( $rule->variable ) && ( $rule->variable == true ) && ( str_replace( "@", "", $rule->name ) == $varName ) ) {
+				return $this->getVariableValue( $rule );
 			}
 		}
 		return null;
 	}
 
 	/**
-	 *
-	 * this function gets the private rules variable and returns an array of the found variables
-	 * it uses a helper method getVariableValue() that contains the logic ot fetch the value from the rule object
+	 * Get an array of the found variables in the parsed input.
 	 *
 	 * @return array
+	 * @phan-return array<string,string|float|array>
 	 */
-	public function getVariables()
-	{
-		$variables = array();
+	public function getVariables() {
+		$variables = [];
 
-		$not_variable_type = array(
-			'Comment',   // this include less comments ( // ) and css comments (/* */)
-			'Import',    // do not search variables in included files @import
-			'Ruleset',   // selectors (.someclass, #someid, …)
-			'Operation', //
-		);
-
-		// @TODO run compilation if not runned yet
-		foreach ($this->rules as $key => $rule) {
-			if (in_array($rule->type, $not_variable_type)) {
-				continue;
-			}
-
-			// Note: it seems rule->type is always Rule when variable = true
-			if ($rule->type == 'Rule' && $rule->variable) {
-				$variables[$rule->name] = $this->getVariableValue($rule);
-			} else {
-				if ($rule->type == 'Comment') {
-					$variables[] = $this->getVariableValue($rule);
-				}
+		$rules = $this->cachedEvaldRules ?? $this->rules;
+		foreach ( $rules as $key => $rule ) {
+			if ( $rule instanceof Less_Tree_Declaration && $rule->variable ) {
+				$variables[$rule->name] = $this->getVariableValue( $rule );
 			}
 		}
 		return $variables;
 	}
 
-	public function findVarByName($var_name)
-	{
-		foreach($this->rules as $rule){
-			if(isset($rule->variable) && ($rule->variable == true)){
-				if($rule->name == $var_name){
-					return $this->getVariableValue($rule);
+	public function findVarByName( $var_name ) {
+		$rules = $this->cachedEvaldRules ?? $this->rules;
+
+		foreach ( $rules as $rule ) {
+			// @phan-suppress-next-line PhanUndeclaredProperty
+			if ( isset( $rule->variable ) && ( $rule->variable == true ) ) {
+				// @phan-suppress-next-line PhanUndeclaredProperty
+				if ( $rule->name == $var_name ) {
+					return $this->getVariableValue( $rule );
 				}
 			}
 		}
@@ -297,330 +322,312 @@ class Less_Parser{
 	}
 
 	/**
-	 *
 	 * This method gets the value of the less variable from the rules object.
 	 * Since the objects vary here we add the logic for extracting the css/less value.
 	 *
-	 * @param $var
-	 *
-	 * @return bool|string
+	 * @param Less_Tree $var
+	 * @return mixed
+	 * @phan-return string|float|array<string|float>
 	 */
-	private function getVariableValue($var)
-	{
-		if (!is_a($var, 'Less_Tree')) {
-			throw new Exception('var is not a Less_Tree object');
-		}
-
-		switch ($var->type) {
-			case 'Color':
-				return $this->rgb2html($var->rgb);
-			case 'Unit':
-				return $var->value. $var->unit->numerator[0];
-			case 'Variable':
-				return $this->findVarByName($var->name);
-			case 'Keyword':
+	private function getVariableValue( Less_Tree $var ) {
+		switch ( get_class( $var ) ) {
+			case Less_Tree_Color::class:
+				return $this->rgb2html( $var->rgb );
+			case Less_Tree_Variable::class:
+				return $this->findVarByName( $var->name );
+			case Less_Tree_Keyword::class:
 				return $var->value;
-			case 'Rule':
-				return $this->getVariableValue($var->value);
-			case 'Value':
-				$value = '';
-				foreach ($var->value as $sub_value) {
-					$value .= $this->getVariableValue($sub_value).' ';
+			case Less_Tree_Anonymous::class:
+				$return = [];
+				if ( is_array( $var->value ) ) {
+					// in compilation phase, Less_Tree_Anonymous::$val can be a Less_Tree[]
+					foreach ( $var->value as $value ) {
+						/** @var Less_Tree $value */
+						$return[ $value->name ] = $this->getVariableValue( $value );
+					}
 				}
-				return $value;
-			case 'Quoted':
-				return $var->quote.$var->value.$var->quote;
-			case 'Dimension':
+				return count( $return ) === 1 ? $return[0] : $return;
+			case Less_Tree_Url::class:
+				// Based on Less_Tree_Url::genCSS()
+				// Recurse to serialize the Less_Tree_Quoted value
+				return 'url(' . $this->getVariableValue( $var->value ) . ')';
+			case Less_Tree_Declaration::class:
+				if ( $var->value instanceof Less_Tree_Anonymous ) {
+					$nodes = $this->parseNode( $var->value->value, [ 'value', 'important' ], 0, [] );
+					return $this->getVariableValue( $nodes[1][0] );
+				}
+				return $this->getVariableValue( $var->value );
+			case Less_Tree_Value::class:
+				$values = [];
+				foreach ( $var->value as $sub_value ) {
+					$values[] = $this->getVariableValue( $sub_value );
+				}
+				return count( $values ) === 1 ? $values[0] : $values;
+			case Less_Tree_Quoted::class:
+				return $var->quote . $var->value . $var->quote;
+			case Less_Tree_Dimension::class:
 				$value = $var->value;
-				if ($var->unit && $var->unit->numerator) {
+				if ( $var->unit && $var->unit->numerator ) {
 					$value .= $var->unit->numerator[0];
 				}
 				return $value;
-			case 'Expression':
-				$value = "";
-				foreach($var->value as $item) {
-					$value .= $this->getVariableValue($item)." ";
+			case Less_Tree_Expression::class:
+				$values = [];
+				foreach ( $var->value as $item ) {
+					$values[] = $this->getVariableValue( $item );
 				}
-				return $value;
-			case 'Operation':
-				throw new Exception('getVariables() require Less to be compiled. please use $parser->getCss() before calling getVariables()');
-			case 'Comment':
-			case 'Import':
-			case 'Ruleset':
+				return implode( ' ', $values );
+			case Less_Tree_Operation::class:
+				throw new Exception( 'getVariables() require Less to be compiled. please use $parser->getCss() before calling getVariables()' );
+			case Less_Tree_Unit::class:
+			case Less_Tree_Comment::class:
+			case Less_Tree_Import::class:
+			case Less_Tree_Ruleset::class:
 			default:
-				throw new Exception("type missing in switch/case getVariableValue for ".$var->type);
+				throw new Exception( "type missing in switch/case getVariableValue for " . get_class( $var ) );
 		}
-		return false;
 	}
 
-	private function rgb2html($r, $g=-1, $b=-1)
-	{
-		if (is_array($r) && sizeof($r) == 3)
-			list($r, $g, $b) = $r;
+	private function rgb2html( $r, $g = -1, $b = -1 ) {
+		if ( is_array( $r ) && count( $r ) == 3 ) {
+			[ $r, $g, $b ] = $r;
+		}
 
-		$r = intval($r); $g = intval($g);
-		$b = intval($b);
-
-		$r = dechex($r<0?0:($r>255?255:$r));
-		$g = dechex($g<0?0:($g>255?255:$g));
-		$b = dechex($b<0?0:($b>255?255:$b));
-
-		$color = (strlen($r) < 2?'0':'').$r;
-		$color .= (strlen($g) < 2?'0':'').$g;
-		$color .= (strlen($b) < 2?'0':'').$b;
-		return '#'.$color;
+		return sprintf( '#%02x%02x%02x', $r, $g, $b );
 	}
 
 	/**
 	 * Run pre-compile visitors
-	 *
 	 */
-	private function PreVisitors($root){
-
-		if( Less_Parser::$options['plugins'] ){
-			foreach(Less_Parser::$options['plugins'] as $plugin){
-				if( !empty($plugin->isPreEvalVisitor) ){
-					$plugin->run($root);
+	private function PreVisitors( $root ) {
+		if ( self::$options['plugins'] ) {
+			foreach ( self::$options['plugins'] as $plugin ) {
+				if ( !empty( $plugin->isPreEvalVisitor ) ) {
+					$plugin->run( $root );
 				}
 			}
 		}
 	}
 
-
 	/**
 	 * Run post-compile visitors
-	 *
 	 */
-	private function PostVisitors($evaldRoot){
-
-		$visitors = array();
+	private function PostVisitors( $evaldRoot ) {
+		$visitors = [];
 		$visitors[] = new Less_Visitor_joinSelector();
-		if( self::$has_extends ){
+		if ( self::$has_extends ) {
 			$visitors[] = new Less_Visitor_processExtends();
 		}
 		$visitors[] = new Less_Visitor_toCSS();
 
-
-		if( Less_Parser::$options['plugins'] ){
-			foreach(Less_Parser::$options['plugins'] as $plugin){
-				if( property_exists($plugin,'isPreEvalVisitor') && $plugin->isPreEvalVisitor ){
+		if ( self::$options['plugins'] ) {
+			foreach ( self::$options['plugins'] as $plugin ) {
+				if ( property_exists( $plugin, 'isPreEvalVisitor' ) && $plugin->isPreEvalVisitor ) {
 					continue;
 				}
 
-				if( property_exists($plugin,'isPreVisitor') && $plugin->isPreVisitor ){
-					array_unshift( $visitors, $plugin);
-				}else{
+				if ( property_exists( $plugin, 'isPreVisitor' ) && $plugin->isPreVisitor ) {
+					array_unshift( $visitors, $plugin );
+				} else {
 					$visitors[] = $plugin;
 				}
 			}
 		}
 
-
-		for($i = 0; $i < count($visitors); $i++ ){
-			$visitors[$i]->run($evaldRoot);
+		for ( $i = 0; $i < count( $visitors ); $i++ ) {
+			$visitors[$i]->run( $evaldRoot );
 		}
-
 	}
 
-
 	/**
-	 * Parse a Less string into css
+	 * Parse a Less string
 	 *
+	 * @throws Less_Exception_Parser If the compiler encounters invalid syntax
 	 * @param string $str The string to convert
-	 * @param string $uri_root The url of the file
-	 * @return Less_Tree_Ruleset|Less_Parser
+	 * @param string|null $file_uri The url of the file
+	 * @return $this
 	 */
-	public function parse( $str, $file_uri = null ){
-
-		if( !$file_uri ){
+	public function parse( $str, $file_uri = null ) {
+		if ( !$file_uri ) {
 			$uri_root = '';
-			$filename = 'anonymous-file-'.Less_Parser::$next_id++.'.less';
-		}else{
-			$file_uri = self::WinPath($file_uri);
+			$filename = 'anonymous-file-' . self::$next_id++ . '.less';
+		} else {
+			$file_uri = self::WinPath( $file_uri );
 			$filename = $file_uri;
-			$uri_root = dirname($file_uri);
+			$uri_root = dirname( $file_uri );
 		}
 
 		$previousFileInfo = $this->env->currentFileInfo;
-		$uri_root = self::WinPath($uri_root);
-		$this->SetFileInfo($filename, $uri_root);
+		$uri_root = self::WinPath( $uri_root );
+		$this->SetFileInfo( $filename, $uri_root );
 
 		$this->input = $str;
 		$this->_parse();
 
-		if( $previousFileInfo ){
+		if ( $previousFileInfo ) {
 			$this->env->currentFileInfo = $previousFileInfo;
 		}
 
 		return $this;
 	}
 
-
 	/**
 	 * Parse a Less string from a given file
 	 *
-	 * @throws Less_Exception_Parser
+	 * @throws Less_Exception_Parser If the compiler encounters invalid syntax
 	 * @param string $filename The file to parse
 	 * @param string $uri_root The url of the file
 	 * @param bool $returnRoot Indicates whether the return value should be a css string a root node
-	 * @return Less_Tree_Ruleset|Less_Parser
+	 * @return Less_Tree_Ruleset|$this
 	 */
-	public function parseFile( $filename, $uri_root = '', $returnRoot = false){
-
-		if( !file_exists($filename) ){
-			$this->Error(sprintf('File `%s` not found.', $filename));
+	public function parseFile( $filename, $uri_root = '', $returnRoot = false ) {
+		if ( !file_exists( $filename ) ) {
+			$this->Error( sprintf( 'File `%s` not found.', $filename ) );
 		}
-
 
 		// fix uri_root?
 		// Instead of The mixture of file path for the first argument and directory path for the second argument has bee
-		if( !$returnRoot && !empty($uri_root) && basename($uri_root) == basename($filename) ){
-			$uri_root = dirname($uri_root);
+		if ( !$returnRoot && !empty( $uri_root ) && basename( $uri_root ) == basename( $filename ) ) {
+			$uri_root = dirname( $uri_root );
 		}
-
 
 		$previousFileInfo = $this->env->currentFileInfo;
 
-
-		if( $filename ){
-			$filename = self::AbsPath($filename, true);
+		if ( $filename ) {
+			$filename = self::AbsPath( $filename, true );
 		}
-		$uri_root = self::WinPath($uri_root);
+		$uri_root = self::WinPath( $uri_root );
 
-		$this->SetFileInfo($filename, $uri_root);
+		$this->SetFileInfo( $filename, $uri_root );
 
-		self::AddParsedFile($filename);
+		$this->env->addParsedFile( $filename );
 
-		if( $returnRoot ){
+		if ( $returnRoot ) {
 			$rules = $this->GetRules( $filename );
-			$return = new Less_Tree_Ruleset(array(), $rules );
-		}else{
+			$return = new Less_Tree_Ruleset( null, $rules );
+		} else {
 			$this->_parse( $filename );
 			$return = $this;
 		}
 
-		if( $previousFileInfo ){
+		if ( $previousFileInfo ) {
 			$this->env->currentFileInfo = $previousFileInfo;
 		}
 
 		return $return;
 	}
 
-
 	/**
 	 * Allows a user to set variables values
 	 * @param array $vars
-	 * @return Less_Parser
+	 * @return $this
 	 */
-	public function ModifyVars( $vars ){
-
-		$this->input = Less_Parser::serializeVars( $vars );
+	public function ModifyVars( $vars ) {
+		$this->input = self::serializeVars( $vars );
 		$this->_parse();
 
 		return $this;
 	}
 
-
 	/**
 	 * @param string $filename
+	 * @param string $uri_root
 	 */
-	public function SetFileInfo( $filename, $uri_root = ''){
+	public function SetFileInfo( $filename, $uri_root = '' ) {
+		$filename = Less_Environment::normalizePath( $filename );
+		$dirname = preg_replace( '/[^\/\\\\]*$/', '', $filename );
 
-		$filename = Less_Environment::normalizePath($filename);
-		$dirname = preg_replace('/[^\/\\\\]*$/','',$filename);
-
-		if( !empty($uri_root) ){
-			$uri_root = rtrim($uri_root,'/').'/';
+		if ( !empty( $uri_root ) ) {
+			$uri_root = rtrim( $uri_root, '/' ) . '/';
 		}
 
-		$currentFileInfo = array();
+		$currentFileInfo = [];
 
-		//entry info
-		if( isset($this->env->currentFileInfo) ){
+		// entry info
+		if ( isset( $this->env->currentFileInfo ) ) {
 			$currentFileInfo['entryPath'] = $this->env->currentFileInfo['entryPath'];
 			$currentFileInfo['entryUri'] = $this->env->currentFileInfo['entryUri'];
 			$currentFileInfo['rootpath'] = $this->env->currentFileInfo['rootpath'];
 
-		}else{
+		} else {
 			$currentFileInfo['entryPath'] = $dirname;
 			$currentFileInfo['entryUri'] = $uri_root;
 			$currentFileInfo['rootpath'] = $dirname;
 		}
 
 		$currentFileInfo['currentDirectory'] = $dirname;
-		$currentFileInfo['currentUri'] = $uri_root.basename($filename);
+		$currentFileInfo['currentUri'] = $uri_root . basename( $filename );
 		$currentFileInfo['filename'] = $filename;
 		$currentFileInfo['uri_root'] = $uri_root;
 
-
-		//inherit reference
-		if( isset($this->env->currentFileInfo['reference']) && $this->env->currentFileInfo['reference'] ){
+		// inherit reference
+		if ( isset( $this->env->currentFileInfo['reference'] ) && $this->env->currentFileInfo['reference'] ) {
 			$currentFileInfo['reference'] = true;
 		}
 
 		$this->env->currentFileInfo = $currentFileInfo;
 	}
 
-
 	/**
-	 * @deprecated 1.5.1.2
-	 *
+	 * @deprecated 1.5.1.2 Use Less_Cache::SetCacheDir instead.
 	 */
-	public function SetCacheDir( $dir ){
-
-		if( !file_exists($dir) ){
-			if( mkdir($dir) ){
-				return true;
-			}
-			throw new Less_Exception_Parser('Less.php cache directory couldn\'t be created: '.$dir);
-
-		}elseif( !is_dir($dir) ){
-			throw new Less_Exception_Parser('Less.php cache directory doesn\'t exist: '.$dir);
-
-		}elseif( !is_writable($dir) ){
-			throw new Less_Exception_Parser('Less.php cache directory isn\'t writable: '.$dir);
-
-		}else{
-			$dir = self::WinPath($dir);
-			Less_Cache::$cache_dir = rtrim($dir,'/').'/';
-			return true;
-		}
+	public function SetCacheDir( $dir ) {
+		trigger_error( 'Less_Parser::SetCacheDir is deprecated, use Less_Cache::SetCacheDir instead', E_USER_DEPRECATED );
+		Less_Cache::SetCacheDir( $dir );
 	}
-
 
 	/**
 	 * Set a list of directories or callbacks the parser should use for determining import paths
 	 *
-	 * @param array $dirs
+	 * Import closures are called with a single `$path` argument containing the unquoted `@import`
+	 * string an input LESS file. The string is unchanged, except for a statically appended ".less"
+	 * suffix if the basename does not yet contain a dot. If a dot is present in the filename, you
+	 * are responsible for choosing whether to expand "foo.bar" to "foo.bar.less". If your callback
+	 * can handle this import statement, return an array with an absolute file path and an optional
+	 * URI path, or return void/null to indicate that your callback does not handle this import
+	 * statement.
+	 *
+	 * Example:
+	 *
+	 *     function ( $path ) {
+	 *         if ( $path === 'virtual/something.less' ) {
+	 *             return [ '/srv/elsewhere/thing.less', null ];
+	 *         }
+	 *     }
+	 *
+	 * @param array $dirs The key should be a server directory from which LESS
+	 * files may be imported. The value is an optional public URL or URL base path that corresponds to
+	 * the same directory (use empty string otherwise). The value may also be a closure, in
+	 * which case the key is ignored.
+	 * @phan-param array<string,string|callable>|callable[] $dirs
 	 */
-	public function SetImportDirs( $dirs ){
-		Less_Parser::$options['import_dirs'] = array();
+	public function SetImportDirs( $dirs ) {
+		self::$options['import_dirs'] = [];
 
-		foreach($dirs as $path => $uri_root){
+		foreach ( $dirs as $path => $uri_root ) {
 
-			$path = self::WinPath($path);
-			if( !empty($path) ){
-				$path = rtrim($path,'/').'/';
+			$path = self::WinPath( $path );
+			if ( !empty( $path ) ) {
+				$path = rtrim( $path, '/' ) . '/';
 			}
 
-			if ( !is_callable($uri_root) ){
-				$uri_root = self::WinPath($uri_root);
-				if( !empty($uri_root) ){
-					$uri_root = rtrim($uri_root,'/').'/';
+			if ( !is_callable( $uri_root ) ) {
+				$uri_root = self::WinPath( $uri_root );
+				if ( !empty( $uri_root ) ) {
+					$uri_root = rtrim( $uri_root, '/' ) . '/';
 				}
 			}
 
-			Less_Parser::$options['import_dirs'][$path] = $uri_root;
+			self::$options['import_dirs'][$path] = $uri_root;
 		}
 	}
 
 	/**
-	 * @param string $file_path
+	 * @param string|null $file_path
 	 */
-	private function _parse( $file_path = null ){
-		$this->rules = array_merge($this->rules, $this->GetRules( $file_path ));
+	private function _parse( $file_path = null ) {
+		$this->rules = array_merge( $this->rules, $this->GetRules( $file_path ) );
 	}
-
 
 	/**
 	 * Return the results of parsePrimary for $file_path
@@ -628,320 +635,481 @@ class Less_Parser{
 	 *
 	 * @param string|null $file_path
 	 */
-	private function GetRules( $file_path ){
+	private function GetRules( $file_path ) {
+		$this->setInput( $file_path );
 
-		$this->SetInput($file_path);
-
-		$cache_file = $this->CacheFile( $file_path );
-		if( $cache_file ){
-			if( Less_Parser::$options['cache_method'] == 'callback' ){
-				if( is_callable(Less_Parser::$options['cache_callback_get']) ){
-					$cache = call_user_func_array(
-						Less_Parser::$options['cache_callback_get'],
-						array($this, $file_path, $cache_file)
-					);
-
-					if( $cache ){
-						$this->UnsetInput();
+		$cache_file = $this->cacheFile( $file_path );
+		if ( $cache_file ) {
+			if ( self::$options['cache_method'] === 'callback' ) {
+				$callback = self::$options['cache_callback_get'];
+				if ( is_callable( $callback ) ) {
+					$cache = $callback( $this, $file_path, $cache_file );
+					if ( $cache ) {
+						$this->unsetInput();
 						return $cache;
 					}
 				}
 
-			}elseif( file_exists($cache_file) ){
-				switch(Less_Parser::$options['cache_method']){
-
-					// Using serialize
-					// Faster but uses more memory
-					case 'serialize':
-						$cache = unserialize(file_get_contents($cache_file));
-						if( $cache ){
-							touch($cache_file);
-							$this->UnsetInput();
-							return $cache;
-						}
-						break;
-
-
-						// Using generated php code
-					case 'var_export':
-					case 'php':
-						$this->UnsetInput();
-						return include($cache_file);
+			} elseif ( self::$options['cache_method'] === 'serialize' && file_exists( $cache_file ) ) {
+				$cache = unserialize( file_get_contents( $cache_file ) );
+				if ( $cache ) {
+					touch( $cache_file );
+					$this->unsetInput();
+					return $cache;
 				}
 			}
 		}
-
+		$this->skipWhitespace( 0 );
 		$rules = $this->parsePrimary();
 
-		if( $this->pos < $this->input_len ){
-			throw new Less_Exception_Chunk($this->input, null, $this->furthest, $this->env->currentFileInfo);
+		if ( $this->pos < $this->input_len ) {
+			throw new Less_Exception_Chunk( $this->input, null, $this->furthest, $this->env->currentFileInfo );
 		}
 
-		$this->UnsetInput();
+		$this->unsetInput();
 
-
-		//save the cache
-		if( $cache_file ){
-			if( Less_Parser::$options['cache_method'] == 'callback' ){
-				if( is_callable(Less_Parser::$options['cache_callback_set']) ){
-					call_user_func_array(
-						Less_Parser::$options['cache_callback_set'],
-						array($this, $file_path, $cache_file, $rules)
-					);
+		// save the cache
+		if ( $cache_file ) {
+			if ( self::$options['cache_method'] === 'callback' ) {
+				$callback = self::$options['cache_callback_set'];
+				if ( is_callable( $callback ) ) {
+					$callback( $this, $file_path, $cache_file, $rules );
 				}
-
-			}else{
-				//msg('write cache file');
-				switch(Less_Parser::$options['cache_method']){
-					case 'serialize':
-						file_put_contents( $cache_file, serialize($rules) );
-						break;
-					case 'php':
-						file_put_contents( $cache_file, '<?php return '.self::ArgString($rules).'; ?>' );
-						break;
-					case 'var_export':
-						//Requires __set_state()
-						file_put_contents( $cache_file, '<?php return '.var_export($rules,true).'; ?>' );
-						break;
-				}
-
-				Less_Cache::CleanCache();
+			} elseif ( self::$options['cache_method'] === 'serialize' ) {
+				file_put_contents( $cache_file, serialize( $rules ) );
+				Less_Cache::CleanCache( self::$options['cache_dir'] );
 			}
 		}
 
 		return $rules;
 	}
 
-
 	/**
-	 * Set up the input buffer
-	 *
+	 * @internal since 4.3.0 No longer a public API.
 	 */
-	public function SetInput( $file_path ){
-
-		if( $file_path ){
+	private function setInput( $file_path ) {
+		// Set up the input buffer
+		if ( $file_path ) {
 			$this->input = file_get_contents( $file_path );
 		}
 
 		$this->pos = $this->furthest = 0;
 
 		// Remove potential UTF Byte Order Mark
-		$this->input = preg_replace('/\\G\xEF\xBB\xBF/', '', $this->input);
-		$this->input_len = strlen($this->input);
+		$this->input = preg_replace( '/\\G\xEF\xBB\xBF/', '', $this->input );
+		$this->input_len = strlen( $this->input );
 
-
-		if( Less_Parser::$options['sourceMap'] && $this->env->currentFileInfo ){
+		if ( self::$options['sourceMap'] && $this->env->currentFileInfo ) {
 			$uri = $this->env->currentFileInfo['currentUri'];
-			Less_Parser::$contentsMap[$uri] = $this->input;
-		}
-
-	}
-
-
-	/**
-	 * Free up some memory
-	 *
-	 */
-	public function UnsetInput(){
-		unset($this->input, $this->pos, $this->input_len, $this->furthest);
-		$this->saveStack = array();
-	}
-
-
-	public function CacheFile( $file_path ){
-
-		if( $file_path && $this->CacheEnabled() ){
-
-			$env = get_object_vars($this->env);
-			unset($env['frames']);
-
-			$parts = array();
-			$parts[] = $file_path;
-			$parts[] = filesize( $file_path );
-			$parts[] = filemtime( $file_path );
-			$parts[] = $env;
-			$parts[] = Less_Version::cache_version;
-			$parts[] = Less_Parser::$options['cache_method'];
-			return Less_Cache::$cache_dir . Less_Cache::$prefix . base_convert( sha1(json_encode($parts) ), 16, 36) . '.lesscache';
+			self::$contentsMap[$uri] = $this->input;
 		}
 	}
 
-
-	static function AddParsedFile($file){
-		self::$imports[] = $file;
+	/**
+	 * @internal since 4.3.0 No longer a public API.
+	 */
+	private function unsetInput() {
+		// Free up some memory
+		$this->input = '';
+		$this->pos = $this->input_len = $this->furthest = 0;
+		$this->saveStack = [];
 	}
 
-	static function AllParsedFiles(){
-		return self::$imports;
+	private function cacheFile( $file_path ) {
+		if ( $file_path && $this->CacheEnabled() ) {
+			$env = get_object_vars( $this->env );
+			unset( $env['frames'] );
+
+			$parts = [
+				$file_path,
+				filesize( $file_path ),
+				filemtime( $file_path ),
+				$env,
+				Less_Version::cache_version,
+				self::$options['cache_method'],
+			];
+			return self::$options['cache_dir'] . Less_Cache::$prefix . base_convert( sha1( json_encode( $parts ) ), 16, 36 ) . '.lesscache';
+		}
 	}
 
 	/**
-	 * @param string $file
+	 * @since 4.3.0
+	 * @return string[]
 	 */
-	static function FileParsed($file){
-		return in_array($file,self::$imports);
+	public function getParsedFiles() {
+		return $this->env->imports;
 	}
 
-
-	function save() {
+	/**
+	 * @internal since 4.3.0 No longer a public API.
+	 */
+	private function save() {
 		$this->saveStack[] = $this->pos;
 	}
 
 	private function restore() {
-		$this->pos = array_pop($this->saveStack);
+		if ( $this->pos > $this->furthest ) {
+			$this->furthest = $this->pos;
+		}
+		$this->pos = array_pop( $this->saveStack );
 	}
 
-	private function forget(){
-		array_pop($this->saveStack);
+	private function forget() {
+		array_pop( $this->saveStack );
 	}
 
 	/**
 	 * Determine if the character at the specified offset from the current position is a white space.
 	 *
 	 * @param int $offset
-	 *
 	 * @return bool
 	 */
-	private function isWhitespace($offset = 0) {
-		return strpos(" \t\n\r\v\f", $this->input[$this->pos + $offset]) !== false;
+	private function isWhitespace( $offset = 0 ) {
+		// @phan-suppress-next-line PhanParamSuspiciousOrder False positive
+		return strpos( " \t\n\r\v\f", $this->input[$this->pos + $offset] ) !== false;
 	}
 
 	/**
-	 * Parse from a token, regexp or string, and move forward if match
+	 * Match a single character in the input.
 	 *
-	 * @param array $toks
-	 * @return array
+	 * @param string $tok
+	 * @return string|null
+	 * @see less-2.5.3.js#parserInput.$char
 	 */
-	private function match($toks){
-
-		// The match is confirmed, add the match length to `this::pos`,
-		// and consume any extra white-space characters (' ' || '\n')
-		// which come after that. The reason for this is that LeSS's
-		// grammar is mostly white-space insensitive.
-		//
-
-		foreach($toks as $tok){
-
-			$char = $tok[0];
-
-			if( $char === '/' ){
-				$match = $this->MatchReg($tok);
-
-				if( $match ){
-					return count($match) === 1 ? $match[0] : $match;
-				}
-
-			}elseif( $char === '#' ){
-				$match = $this->MatchChar($tok[1]);
-
-			}else{
-				// Non-terminal, match using a function call
-				$match = $this->$tok();
-
-			}
-
-			if( $match ){
-				return $match;
-			}
-		}
-	}
-
-	/**
-	 * @param string[] $toks
-	 *
-	 * @return string
-	 */
-	private function MatchFuncs($toks){
-
-		if( $this->pos < $this->input_len ){
-			foreach($toks as $tok){
-				$match = $this->$tok();
-				if( $match ){
-					return $match;
-				}
-			}
-		}
-
-	}
-
-	// Match a single character in the input,
-	private function MatchChar($tok){
-		if( ($this->pos < $this->input_len) && ($this->input[$this->pos] === $tok) ){
-			$this->skipWhitespace(1);
+	private function matchChar( $tok ) {
+		if ( ( $this->pos < $this->input_len ) && ( $this->input[$this->pos] === $tok ) ) {
+			$this->skipWhitespace( 1 );
 			return $tok;
 		}
 	}
 
-	// Match a regexp from the current start point
-	private function MatchReg($tok){
-
-		if( preg_match($tok, $this->input, $match, 0, $this->pos) ){
-			$this->skipWhitespace(strlen($match[0]));
-			return $match;
+	/**
+	 * Match a regexp from the current start point
+	 *
+	 * @return string|array|null
+	 * @see less-2.5.3.js#parserInput.$re
+	 */
+	private function matchReg( $tok ) {
+		if ( preg_match( $tok, $this->input, $match, 0, $this->pos ) ) {
+			$this->skipWhitespace( strlen( $match[0] ) );
+			return count( $match ) === 1 ? $match[0] : $match;
 		}
 	}
 
+	/**
+	 * Match an exact string of characters.
+	 *
+	 * @param string $tok
+	 * @return string|null
+	 * @see less-2.5.3.js#parserInput.$str
+	 */
+	private function matchStr( $tok ) {
+		$tokLength = strlen( $tok );
+		if (
+			( $this->pos < $this->input_len ) &&
+			substr( $this->input, $this->pos, $tokLength ) === $tok
+		) {
+			$this->skipWhitespace( $tokLength );
+			return $tok;
+		}
+	}
+
+	/**
+	 * @param int|null $loc
+	 * @return array|string|void|null
+	 * @see less-3.13.1.js#parserInput.$quoted
+	 */
+	private function parseQuoted( $loc = null ) {
+		$pos = $loc ?? $this->pos;
+		$startChar = $this->input[ $pos ] ?? '';
+		if ( $startChar !== '\'' && $startChar !== '"' ) {
+			return;
+		}
+		$currentPos = $pos;
+		$i = 1;
+		while ( $currentPos + $i < $this->input_len ) {
+			// Optimization: Skip over irrelevant chars without slow loop
+			$i += strcspn( $this->input, "\n\r$startChar\\", $currentPos + $i );
+			switch ( $this->input[$currentPos + $i++] ) {
+				case "\\":
+					$i++;
+					break;
+				case "\r":
+				case "\n":
+					break;
+				case $startChar:
+					// NOTE: Our optimization means we look ahead instead of behind,
+					// so no +1s here.
+					$str = substr( $this->input, $currentPos, $i );
+					if ( !$loc && $loc !== 0 ) {
+						$this->skipWhitespace( $i );
+						return $str;
+					}
+					return [ $startChar, $str ];
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Permissive parsing. Ignores everything except matching {} [] () and quotes
+	 * until matching token (outside of blocks)
+	 * @see less-3.13.1.js#parserInput.$parseUntil
+	 */
+	private function parseUntil( $tok ) {
+		$quote = '';
+		$returnVal = null;
+		$inComment = false;
+		$blockDepth = 0;
+		$blockStack = [];
+		$parseGroups = [];
+		$startPos = $this->pos;
+		$lastPos = $this->pos;
+		$i = $this->pos;
+		$loop = true;
+		if ( is_string( $tok ) ) {
+			$testChar = static function ( $char ) use ( $tok ) {
+				return $tok === $char;
+			};
+		} else {
+			$testChar = static function ( $char ) use ( $tok ) {
+				return in_array( $char, $tok );
+			};
+		}
+		do {
+			$nextChar = $this->input[$i];
+			if ( $blockDepth === 0 && $testChar( $nextChar ) ) {
+				$returnVal = substr( $this->input, $lastPos, $i - $lastPos );
+				if ( $returnVal ) {
+					$parseGroups[] = $returnVal;
+				} else {
+					$parseGroups[] = ' ';
+				}
+				$returnVal = $parseGroups;
+				$this->skipWhitespace( $i - $startPos );
+				$loop = false;
+			} else {
+				if ( $inComment ) {
+					if ( $nextChar === '*' && ( $this->input[$i + 1] ?? '' ) === '/' ) {
+						$i++;
+						$blockDepth--;
+						$inComment = false;
+					}
+					$i++;
+					continue;
+				}
+				switch ( $nextChar ) {
+					case '\\':
+						$i++;
+						$nextChar = $this->input[$i] ?? '';
+						$parseGroups[] = substr( $this->input, $lastPos, $i - $lastPos + 1 );
+						$lastPos = $i + 1;
+						break;
+					case '/':
+						if ( ( $this->input[$i + 1] ?? '' ) === '*' ) {
+							$i++;
+							$inComment = true;
+							$blockDepth++;
+						}
+						break;
+					case '\'':
+					case '"':
+						$quote = $this->parseQuoted( $i );
+						if ( $quote ) {
+							$parseGroups[] = substr( $this->input, $lastPos, $i - $lastPos );
+							$parseGroups[] = $quote;
+							$i += strlen( $quote[1] ) - 1;
+							$lastPos = $i + 1;
+						} else {
+							$this->skipWhitespace( $i - $startPos );
+							$returnVal = $nextChar;
+							$loop = false;
+						}
+						break;
+					case '{':
+						$blockStack[] = '}';
+						$blockDepth++;
+						break;
+					case '(':
+						$blockStack[] = ')';
+						$blockDepth++;
+						break;
+					case '[':
+						$blockStack[] = ']';
+						$blockDepth++;
+						break;
+					case '}':
+					case ')':
+					case ']':
+						$expected = array_pop( $blockStack );
+						if ( $nextChar === $expected ) {
+							$blockDepth--;
+						} else {
+							// move the parser to the error and return expected;
+							$this->skipWhitespace( $i - $startPos );
+							$returnVal = $expected;
+							$loop = false;
+						}
+				}
+				$i++;
+				if ( $i > $this->input_len ) {
+					$loop = false;
+				}
+			}
+		} while ( $loop );
+
+		return $returnVal ?: null;
+	}
 
 	/**
 	 * Same as match(), but don't change the state of the parser,
 	 * just return the match.
 	 *
 	 * @param string $tok
-	 * @return integer
+	 * @return int|false
 	 */
-	public function PeekReg($tok){
-		return preg_match($tok, $this->input, $match, 0, $this->pos);
+	private function peekReg( $tok ) {
+		return preg_match( $tok, $this->input, $match, 0, $this->pos );
 	}
 
 	/**
 	 * @param string $tok
 	 */
-	public function PeekChar($tok){
-		//return ($this->input[$this->pos] === $tok );
-		return ($this->pos < $this->input_len) && ($this->input[$this->pos] === $tok );
+	private function peekChar( $tok ) {
+		return ( $this->pos < $this->input_len ) && ( $this->input[$this->pos] === $tok );
 	}
 
-
 	/**
-	 * @param integer $length
+	 * @param int $length
+	 * @see less-2.5.3.js#skipWhitespace
 	 */
-	public function skipWhitespace($length){
-
+	private function skipWhitespace( $length ) {
 		$this->pos += $length;
 
-		for(; $this->pos < $this->input_len; $this->pos++ ){
-			$c = $this->input[$this->pos];
+		for ( ; $this->pos < $this->input_len; $this->pos++ ) {
+			$currentChar = $this->input[$this->pos];
 
-			if( ($c !== "\n") && ($c !== "\r") && ($c !== "\t") && ($c !== ' ') ){
+			if ( $this->autoCommentAbsorb && $currentChar === '/' ) {
+				$nextChar = $this->input[$this->pos + 1] ?? '';
+				if ( $nextChar === '/' ) {
+					$comment = [ 'index' => $this->pos, 'isLineComment' => true ];
+					$nextNewLine = strpos( $this->input, "\n", $this->pos + 2 );
+					if ( $nextNewLine === false ) {
+						$nextNewLine = $this->input_len ?? 0;
+					}
+					$this->pos = $nextNewLine;
+					$comment['text'] = substr( $this->input, $this->pos, $nextNewLine - $this->pos );
+					$this->commentStore[] = $comment;
+					continue;
+				} elseif ( $nextChar === '*' ) {
+					$nextStarSlash = strpos( $this->input, "*/", $this->pos + 2 );
+					if ( $nextStarSlash !== false ) {
+						$comment = [
+							'index' => $this->pos,
+							'text' => substr( $this->input, $this->pos, $nextStarSlash + 2 - $this->pos ),
+							'isLineComment' => false,
+						];
+						$this->pos += strlen( $comment['text'] ) - 1;
+						$this->commentStore[] = $comment;
+						continue;
+					}
+				}
+				break;
+			}
+
+			// Optimization: Skip over irrelevant chars without slow loop
+			$skip = strspn( $this->input, " \n\t\r", $this->pos );
+			if ( $skip ) {
+				$this->pos += $skip - 1;
+			}
+			if ( !$skip && $this->pos < $this->input_len ) {
 				break;
 			}
 		}
 	}
 
+	/**
+	 * Parse a token from a regexp or method name string
+	 *
+	 * @param string $tok
+	 * @param string|null $msg
+	 * @return string|array|never
+	 * @see less-3.13.1.js#Parser.expect
+	 */
+	private function expect( $tok, $msg = null ) {
+		$result = $this->matchReg( $tok );
+		if ( $result ) {
+			return $result;
+		}
+		$this->Error( $msg ?? "expected '" . $tok . "' got '" . $this->input[$this->pos] . "'" );
+	}
 
 	/**
 	 * @param string $tok
 	 * @param string|null $msg
 	 */
-	public function expect($tok, $msg = NULL) {
-		$result = $this->match( array($tok) );
-		if (!$result) {
-			$this->Error( $msg	? "Expected '" . $tok . "' got '" . $this->input[$this->pos] . "'" : $msg );
+	private function expectChar( $tok, $msg = null ) {
+		$result = $this->matchChar( $tok );
+		if ( !$result ) {
+			$msg = $msg ?: "Expected '" . $tok . "' got '" . $this->input[$this->pos] . "'";
+			$this->Error( $msg );
 		} else {
 			return $result;
 		}
 	}
 
 	/**
-	 * @param string $tok
+	 * @param string $str
+	 * @see less-3.13.1.js#ParserInput.start
 	 */
-	public function expectChar($tok, $msg = null ){
-		$result = $this->MatchChar($tok);
-		if( !$result ){
-			$msg = $msg ? $msg : "Expected '" . $tok . "' got '" . $this->input[$this->pos] . "'";
-			$this->Error( $msg );
-		}else{
-			return $result;
+	private function parserInputStart( $str ) {
+		$this->pos = $this->furthest = 0;
+		$this->input = $str;
+		$this->input_len = strlen( $str );
+		$this->skipWhitespace( 0 );
+	}
+
+	/**
+	 *  Used after initial parsing to create nodes on the fly
+	 *
+	 * @param string $str string to parse
+	 * @param string[] $parseList array of parsers to run input through e.g. ["value", "important"]
+	 * @param int $currentIndex start number to begin indexing
+	 * @param array $fileInfo fileInfo to attach to created nodes
+	 * @return array
+	 * @see less-3.13.1.js#Parser.parseNode
+	 */
+	public function parseNode( $str, array $parseList, $currentIndex, $fileInfo ) {
+		$returnNodes = [];
+		try {
+			$this->parserInputStart( $str );
+			foreach ( $parseList as $p ) {
+				$i = $this->pos;
+				$method = 'parse' . ucfirst( $p );
+				if ( !method_exists( $this, $method ) ) {
+					throw new CompileError( 'Unknown parser ' . $p );
+				}
+				$result = $this->$method();
+				if ( $result ) {
+					$result->index = $i + $currentIndex;
+					$result->currentFileInfo = $fileInfo;
+					$returnNodes[] = $result;
+				} else {
+					$returnNodes[] = null;
+				}
+			}
+			if ( $this->pos >= $this->input_len ) {
+				return [ null, $returnNodes ];
+			} else {
+				return [ true, null ];
+			}
+		} catch ( Less_Exception_Parser $e ) {
+			throw new Less_Exception_Parser(
+				$e->getMessage(),
+				$e,
+				( $e->index ?? 0 ) + $currentIndex,
+				$fileInfo
+			);
 		}
 	}
 
@@ -950,7 +1118,7 @@ class Less_Parser{
 	//
 	// The basic structure of the syntax tree generated is as follows:
 	//
-	//   Ruleset ->  Rule -> Value -> Expression -> Entity
+	//   Ruleset ->  Declaration -> Value -> Expression -> Entity
 	//
 	// Here's some LESS code:
 	//
@@ -964,9 +1132,9 @@ class Less_Parser{
 	// And here's what the parse tree might look like:
 	//
 	//	 Ruleset (Selector '.class', [
-	//		 Rule ("color",  Value ([Expression [Color #fff]]))
-	//		 Rule ("border", Value ([Expression [Dimension 1px][Keyword "solid"][Color #000]]))
-	//		 Rule ("width",  Value ([Expression [Operation "+" [Variable "@w"][Dimension 4px]]]))
+	//		 Declaration ("color",  Value ([Expression [Color #fff]]))
+	//		 Declaration ("border", Value ([Expression [Dimension 1px][Keyword "solid"][Color #000]]))
+	//		 Declaration ("width",  Value ([Expression [Operation "+" [Variable "@w"][Dimension 4px]]]))
 	//		 Ruleset (Selector [Element '>', '.child'], [...])
 	//	 ])
 	//
@@ -983,188 +1151,148 @@ class Less_Parser{
 	// rule, which represents `{ ... }`, the `ruleset` rule, and this `primary` rule,
 	// as represented by this simplified grammar:
 	//
-	//	 primary  →  (ruleset | rule)+
+	//	 primary  →  (ruleset | declaration )+
 	//	 ruleset  →  selector+ block
 	//	 block	→  '{' primary '}'
 	//
 	// Only at one point is the primary rule not called from the
 	// block rule: at the root level.
 	//
-	private function parsePrimary(){
-		$root = array();
+	// @see less-2.5.3.js#parsers.primary
+	private function parsePrimary() {
+		$root = [];
 
-		while( true ){
+		while ( true ) {
 
-			if( $this->pos >= $this->input_len ){
+			while ( true ) {
+				$node = $this->parseComment();
+				if ( !$node ) {
+					break;
+				}
+				$root[] = $node;
+			}
+
+			// always process comments before deciding if finished
+			if ( $this->pos >= $this->input_len ) {
 				break;
 			}
 
-			$node = $this->parseExtend(true);
-			if( $node ){
-				$root = array_merge($root,$node);
+			if ( $this->peekChar( '}' ) ) {
+				break;
+			}
+
+			$node = $this->parseExtend( true );
+			if ( $node ) {
+				$root = array_merge( $root, $node );
 				continue;
 			}
 
-			//$node = $this->MatchFuncs( array( 'parseMixinDefinition', 'parseRule', 'parseRuleset', 'parseMixinCall', 'parseComment', 'parseDirective'));
-			$node = $this->MatchFuncs( array( 'parseMixinDefinition', 'parseNameValue', 'parseRule', 'parseRuleset', 'parseMixinCall', 'parseComment', 'parseRulesetCall', 'parseDirective'));
+			$node = $this->parseMixinDefinition()
+				// Optimisation: NameValue is specific to less.php
+				/**
+				 * TODO enabling $this->parseNameValue causes property-accessors to fail with
+				 *
+				 * 'error evaluating function `lighten` The first argument to lighten must be a
+				 * color index: 146 in property-accessors.less on line 9,
+				 *
+				 * note: the Less_Tree_NameValue specifies that it may break color keyword
+				 * interpretation
+				 */
+				// ?? $this->parseNameValue()
+				?? $this->parseDeclaration()
+				?? $this->parseRuleset()
+				?? $this->parseMixinCall( false, false )
+				?? $this->parseVariableCall()
+				?? $this->parseEntitiesCall()
+				?? $this->parseAtRule();
 
-			if( $node ){
+			if ( $node ) {
 				$root[] = $node;
-			}elseif( !$this->MatchReg('/\\G[\s\n;]+/') ){
+			} elseif ( !$this->matchReg( '/\\G[\s\n;]+/' ) ) {
 				break;
 			}
 
-			if( $this->PeekChar('}') ){
-				break;
-			}
 		}
 
 		return $root;
 	}
 
-
-
-	// We create a Comment node for CSS comments `/* */`,
-	// but keep the LeSS comments `//` silent, by just skipping
-	// over them.
-	private function parseComment(){
-
-		if( $this->input[$this->pos] !== '/' ){
-			return;
-		}
-
-		if( $this->input[$this->pos+1] === '/' ){
-			$match = $this->MatchReg('/\\G\/\/.*/');
-			return $this->NewObj4('Less_Tree_Comment',array($match[0], true, $this->pos, $this->env->currentFileInfo));
-		}
-
-		//$comment = $this->MatchReg('/\\G\/\*(?:[^*]|\*+[^\/*])*\*+\/\n?/');
-		$comment = $this->MatchReg('/\\G\/\*(?s).*?\*+\/\n?/');//not the same as less.js to prevent fatal errors
-		if( $comment ){
-			return $this->NewObj4('Less_Tree_Comment',array($comment[0], false, $this->pos, $this->env->currentFileInfo));
+	/**
+	 * comments are collected by the main parsing mechanism and then assigned to nodes
+	 * where the current structure allows it
+	 *
+	 * @return Less_Tree_Comment|void
+	 * @see less-2.5.3.js#parsers.comment
+	 */
+	private function parseComment() {
+		$comment = array_shift( $this->commentStore );
+		if ( $comment ) {
+			return new Less_Tree_Comment(
+				$comment['text'],
+				$comment['isLineComment'],
+				$comment['index'],
+				$this->env->currentFileInfo
+			);
 		}
 	}
-
-	private function parseComments(){
-		$comments = array();
-
-		while( $this->pos < $this->input_len ){
-			$comment = $this->parseComment();
-			if( !$comment ){
-				break;
-			}
-
-			$comments[] = $comment;
-		}
-
-		return $comments;
-	}
-
-
-
-	//
-	// A string, which supports escaping " and '
-	//
-	//	 "milky way" 'he\'s the one!'
-	//
-	private function parseEntitiesQuoted() {
-		$j = $this->pos;
-		$e = false;
-		$index = $this->pos;
-
-		if( $this->input[$this->pos] === '~' ){
-			$j++;
-			$e = true; // Escaped strings
-		}
-
-		$char = $this->input[$j];
-		if( $char !== '"' && $char !== "'" ){
-			return;
-		}
-
-		if ($e) {
-			$this->MatchChar('~');
-		}
-
-
-		$matched = $this->MatchQuoted($char, $j+1);
-		if( $matched === false ){
-			return;
-		}
-
-		$quoted = $char.$matched.$char;
-		return $this->NewObj5('Less_Tree_Quoted',array($quoted, $matched, $e, $index, $this->env->currentFileInfo) );
-	}
-
 
 	/**
-	 * When PCRE JIT is enabled in php, regular expressions don't work for matching quoted strings
-	 *
-	 *	$regex	= '/\\G\'((?:[^\'\\\\\r\n]|\\\\.|\\\\\r\n|\\\\[\n\r\f])*)\'/';
-	 *	$regex	= '/\\G"((?:[^"\\\\\r\n]|\\\\.|\\\\\r\n|\\\\[\n\r\f])*)"/';
-	 *
+	 * @see less-3.13.1.js#parsers.entities.mixinLookup
 	 */
-	private function MatchQuoted($quote_char, $i){
-
-		$matched = '';
-		while( $i < $this->input_len ){
-			$c = $this->input[$i];
-
-			//escaped character
-			if( $c === '\\' ){
-				$matched .= $c . $this->input[$i+1];
-				$i += 2;
-				continue;
-			}
-
-			if( $c === $quote_char ){
-				$this->pos = $i+1;
-				$this->skipWhitespace(0);
-				return $matched;
-			}
-
-			if( $c === "\r" || $c === "\n" ){
-				return false;
-			}
-
-			$i++;
-			$matched .= $c;
-		}
-
-		return false;
+	private function parseEntitiesMixinLookup() {
+		return $this->parseMixinCall( true, true );
 	}
 
-
-	//
-	// A catch-all word, such as:
-	//
-	//	 black border-collapse
-	//
-	private function parseEntitiesKeyword(){
-
-		//$k = $this->MatchReg('/\\G[_A-Za-z-][_A-Za-z0-9-]*/');
-		$k = $this->MatchReg('/\\G%|\\G[_A-Za-z-][_A-Za-z0-9-]*/');
-		if( $k ){
-			$k = $k[0];
-			$color = $this->fromKeyword($k);
-			if( $color ){
-				return $color;
-			}
-			return $this->NewObj1('Less_Tree_Keyword',$k);
+	/**
+	 * A string, which supports escaping " and '
+	 *
+	 *	 "milky way" 'he\'s the one!'
+	 *
+	 * @return Less_Tree_Quoted|null
+	 * @see less-3.13.1.js#entities.quoted
+	 */
+	private function parseEntitiesQuoted( $forceEscaped = false ) {
+		// Optimization: Inline matchChar() here, with its skipWhitespace(1) call below
+		$isEscaped = ( $this->input[ $this->pos ] ?? null ) === '~';
+		$index = $this->pos;
+		if ( $forceEscaped && !$isEscaped ) {
+			return;
 		}
+		// Optimization: Move save() down to avoid save()+restore()
+		// overhead during the early return above which is a hot code path.
+		$this->save();
+		if ( $isEscaped ) {
+			$this->skipWhitespace( 1 );
+		}
+
+		$str = $this->parseQuoted();
+		if ( !$str ) {
+			$this->restore();
+			return;
+		}
+		$this->forget();
+		return new Less_Tree_Quoted(
+			$str[0],
+			substr( $str, 1, -1 ),
+			$isEscaped,
+			$index,
+			$this->env->currentFileInfo
+		);
 	}
 
-	// duplicate of Less_Tree_Color::FromKeyword
-	private function FromKeyword( $keyword ){
-		$keyword = strtolower($keyword);
-
-		if( Less_Colors::hasOwnProperty($keyword) ){
-			// detect named color
-			return $this->NewObj1('Less_Tree_Color',substr(Less_Colors::color($keyword), 1));
-		}
-
-		if( $keyword === 'transparent' ){
-			return $this->NewObj3('Less_Tree_Color', array( array(0, 0, 0), 0, true));
+	/**
+	 * A catch-all word, such as:
+	 *
+	 *	 black border-collapse
+	 *
+	 * @return Less_Tree_Keyword|Less_Tree_Color|null
+	 * @see less-3.13.1.js#parsers.entities.keyword
+	 */
+	private function parseEntitiesKeyword() {
+		$k = $this->matchChar( '%' )
+			?? $this->matchReg( '/\\G\\[?(?:[\\w-]|\\\\(?:[A-Fa-f0-9]{1,6} ?|[^A-Fa-f0-9]))+\\]?/' );
+		if ( $k ) {
+			return Less_Tree_Color::fromKeyword( $k ) ?? new Less_Tree_Keyword( $k );
 		}
 	}
 
@@ -1178,86 +1306,124 @@ class Less_Parser{
 	//
 	// The arguments are parsed with the `entities.arguments` parser.
 	//
-	private function parseEntitiesCall(){
+	// @see less-3.13.1.js#parsers.entities.call
+	private function parseEntitiesCall() {
 		$index = $this->pos;
 
-		if( !preg_match('/\\G([\w-]+|%|progid:[\w\.]+)\(/', $this->input, $name,0,$this->pos) ){
+		if ( $this->peekReg( '/\\Gurl\(/i' ) ) {
 			return;
 		}
-		$name = $name[1];
-		$nameLC = strtolower($name);
 
-		if ($nameLC === 'url') {
-			return null;
+		$this->save();
+
+		$name = $this->matchReg( '/\\G([\w-]+|%|progid:[\w\.]+)\(/' );
+		if ( !$name ) {
+			$this->forget();
+			return;
 		}
 
-		$this->pos += strlen($name);
+		$args = null;
 
-		if( $nameLC === 'alpha' ){
-			$alpha_ret = $this->parseAlpha();
-			if( $alpha_ret ){
-				return $alpha_ret;
+		$name = $name[1];
+
+		// NOTE: Inline equivalent of less-3.13.1.js#customFuncCall
+		$nameLC = strtolower( $name );
+		if ( $nameLC === 'alpha' ) {
+			$args = $this->parseAlpha();
+			// NOTE: Equivalent of stop=true for parseAlpha in customFuncCall()
+			if ( $args ) {
+				$this->forget();
+				return $args;
 			}
 		}
+		if ( $nameLC === 'boolean' || $nameLC === 'if' ) {
+			$args = [ $this->parseCondition() ?? $this->Error( 'expected condition' ) ];
+		}
 
-		$this->MatchChar('('); // Parse the '(' and consume whitespace.
+		$args = $this->parseEntitiesArguments( $args );
 
-		$args = $this->parseEntitiesArguments();
-
-		if( !$this->MatchChar(')') ){
+		if ( !$this->matchChar( ')' ) ) {
+			$this->restore();
 			return;
 		}
 
-		if ($name) {
-			return $this->NewObj4('Less_Tree_Call',array($name, $args, $index, $this->env->currentFileInfo) );
-		}
+		$this->forget();
+		return new Less_Tree_Call( $name, $args, $index, $this->env->currentFileInfo );
 	}
 
 	/**
 	 * Parse a list of arguments
 	 *
-	 * @return array
+	 * @return array<Less_Tree_Assignment|Less_Tree_Expression>
+	 * @see less-3.13.1.js#parsers.entities.arguments
 	 */
-	private function parseEntitiesArguments(){
+	private function parseEntitiesArguments( $prevArgs = null ) {
+		// NOTE: In Less.js, prevArgs can be undefined (no args parsed) or false (set below).
+		// We treat both of those as null in PHP so that we can use ?? to easily distinguish
+		// these, without treating empty array the same as false.
+		$argsComma = $prevArgs ?? [];
+		$argsSemiColon = [];
+		$isSemiColonSeparated = false;
+		$this->save();
+		while ( true ) {
+			if ( $prevArgs !== null ) {
+				$prevArgs = null;
+			} else {
+				$value = $this->parseDetachedRuleset() ?? $this->parseEntitiesAssignment() ?? $this->parseExpression();
+				if ( !$value ) {
+					break;
+				}
 
-		$args = array();
-		while( true ){
-			$arg = $this->MatchFuncs( array('parseEntitiesAssignment','parseExpression') );
-			if( !$arg ){
-				break;
+				if ( $value instanceof Less_Tree_Expression && count( $value->value ) == 1 ) {
+					$value = $value->value[0];
+				}
+				$argsComma[] = $value;
 			}
 
-			$args[] = $arg;
-			if( !$this->MatchChar(',') ){
-				break;
+			if ( $this->matchChar( ',' ) ) {
+				continue;
 			}
+			if ( $this->matchChar( ';' ) || $isSemiColonSeparated ) {
+				$isSemiColonSeparated = true;
+				// NOTE: Avoid apparent Less.js bug, accessing undefined argsComma[0]
+				$value = !$argsComma ? null : new Less_Tree_Value( $argsComma );
+				$argsSemiColon[] = $value;
+				$argsComma = [];
+			}
+
 		}
-		return $args;
+		$this->forget();
+		return $isSemiColonSeparated ? $argsSemiColon : $argsComma;
 	}
 
-	private function parseEntitiesLiteral(){
-		return $this->MatchFuncs( array('parseEntitiesDimension','parseEntitiesColor','parseEntitiesQuoted','parseUnicodeDescriptor') );
+	/** @return Less_Tree_Dimension|Less_Tree_Color|Less_Tree_Quoted|Less_Tree_UnicodeDescriptor|null */
+	private function parseEntitiesLiteral() {
+		return $this->parseEntitiesDimension() ?? $this->parseEntitiesColor() ?? $this->parseEntitiesQuoted() ?? $this->parseUnicodeDescriptor();
 	}
 
-	// Assignments are argument entities for calls.
-	// They are present in ie filter properties as shown below.
-	//
-	//	 filter: progid:DXImageTransform.Microsoft.Alpha( *opacity=50* )
-	//
+	/**
+	 * Assignments are argument entities for calls.
+	 *
+	 * They are present in IE filter properties as shown below.
+	 *
+	 *	 filter: progid:DXImageTransform.Microsoft.Alpha( *opacity=50* )
+	 *
+	 * @return Less_Tree_Assignment|null
+	 * @see less-2.5.3.js#parsers.entities.assignment
+	 */
 	private function parseEntitiesAssignment() {
-
-		$key = $this->MatchReg('/\\G\w+(?=\s?=)/');
-		if( !$key ){
+		$key = $this->matchReg( '/\\G\w+(?=\s?=)/' );
+		if ( !$key ) {
 			return;
 		}
 
-		if( !$this->MatchChar('=') ){
+		if ( !$this->matchChar( '=' ) ) {
 			return;
 		}
 
 		$value = $this->parseEntity();
-		if( $value ){
-			return $this->NewObj2('Less_Tree_Assignment',array($key[0], $value));
+		if ( $value ) {
+			return new Less_Tree_Assignment( $key, $value );
 		}
 	}
 
@@ -1268,323 +1434,490 @@ class Less_Parser{
 	// standard function calls. The difference is that the argument doesn't have
 	// to be enclosed within a string, so it can't be parsed as an Expression.
 	//
-	private function parseEntitiesUrl(){
+	private function parseEntitiesUrl() {
+		$char = $this->input[$this->pos] ?? null;
 
-
-		if( $this->input[$this->pos] !== 'u' || !$this->matchReg('/\\Gurl\(/') ){
+		$this->autoCommentAbsorb = false;
+		// Optimisation: 'u' check is specific to less.php
+		if ( $char !== 'u' || !$this->matchReg( '/\\Gurl\(/' ) ) {
+			$this->autoCommentAbsorb = true;
 			return;
 		}
 
-		$value = $this->match( array('parseEntitiesQuoted','parseEntitiesVariable','/\\Gdata\:.*?[^\)]+/','/\\G(?:(?:\\\\[\(\)\'"])|[^\(\)\'"])+/') );
-		if( !$value ){
+		$value = $this->parseEntitiesQuoted()
+			?? $this->parseEntitiesVariable()
+			?? $this->parseEntitiesProperty()
+			?? $this->matchReg( '/\\Gdata\:.*?[^\)]+/' ) // TODO less doesn't handle this
+			?? $this->matchReg( '/\\G(?:(?:\\\\[\(\)\'"])|[^\(\)\'"])+/' )
+			?? null;
+
+		if ( !$value ) {
 			$value = '';
 		}
+		$this->autoCommentAbsorb = true;
+		$this->expectChar( ')' );
 
-
-		$this->expectChar(')');
-
-
-		if( isset($value->value) || $value instanceof Less_Tree_Variable ){
-			return $this->NewObj2('Less_Tree_Url',array($value, $this->env->currentFileInfo));
+		if ( $value instanceof Less_Tree_Quoted
+			|| $value instanceof Less_Tree_Variable
+			|| $value instanceof Less_Tree_Property ) {
+			return new Less_Tree_Url( $value, $this->env->currentFileInfo );
 		}
 
-		return $this->NewObj2('Less_Tree_Url', array( $this->NewObj1('Less_Tree_Anonymous',$value), $this->env->currentFileInfo) );
+		return new Less_Tree_Url( new Less_Tree_Anonymous( $value ), $this->env->currentFileInfo );
 	}
 
-
-	//
-	// A Variable entity, such as `@fink`, in
-	//
-	//	 width: @fink + 2px
-	//
-	// We use a different parser for variable definitions,
-	// see `parsers.variable`.
-	//
-	private function parseEntitiesVariable(){
+	/**
+	 * A Variable entity, such as `@fink`, in
+	 *
+	 *	 width: @fink + 2px
+	 *
+	 * We use a different parser for variable definitions,
+	 * see `parsers.variable`.
+	 *
+	 * @return Less_Tree_Variable|Less_Tree_VariableCall|Less_Tree_NamespaceValue|null
+	 * @see less-3.13.1.js#parsers.entities.variable
+	 */
+	private function parseEntitiesVariable() {
 		$index = $this->pos;
-		if ($this->PeekChar('@') && ($name = $this->MatchReg('/\\G@@?[\w-]+/'))) {
-			return $this->NewObj3('Less_Tree_Variable', array( $name[0], $index, $this->env->currentFileInfo));
-		}
-	}
+		$this->save();
 
-
-	// A variable entity using the protective {} e.g. @{var}
-	private function parseEntitiesVariableCurly() {
-		$index = $this->pos;
-
-		if( $this->input_len > ($this->pos+1) && $this->input[$this->pos] === '@' && ($curly = $this->MatchReg('/\\G@\{([\w-]+)\}/')) ){
-			return $this->NewObj3('Less_Tree_Variable',array('@'.$curly[1], $index, $this->env->currentFileInfo));
-		}
-	}
-
-	//
-	// A Hexadecimal color
-	//
-	//	 #4F3C2F
-	//
-	// `rgb` and `hsl` colors are parsed through the `entities.call` parser.
-	//
-	private function parseEntitiesColor(){
-		if ($this->PeekChar('#') && ($rgb = $this->MatchReg('/\\G#([A-Fa-f0-9]{6}|[A-Fa-f0-9]{3})/'))) {
-			return $this->NewObj1('Less_Tree_Color',$rgb[1]);
-		}
-	}
-
-	//
-	// A Dimension, that is, a number and a unit
-	//
-	//	 0.5em 95%
-	//
-	private function parseEntitiesDimension(){
-
-		$c = @ord($this->input[$this->pos]);
-
-		//Is the first char of the dimension 0-9, '.', '+' or '-'
-		if (($c > 57 || $c < 43) || $c === 47 || $c == 44){
-			return;
-		}
-
-		$value = $this->MatchReg('/\\G([+-]?\d*\.?\d+)(%|[a-z]+)?/');
-		if( $value ){
-
-			if( isset($value[2]) ){
-				return $this->NewObj2('Less_Tree_Dimension', array($value[1],$value[2]));
-			}
-			return $this->NewObj1('Less_Tree_Dimension',$value[1]);
-		}
-	}
-
-
-	//
-	// A unicode descriptor, as is used in unicode-range
-	//
-	// U+0?? or U+00A1-00A9
-	//
-	function parseUnicodeDescriptor() {
-		$ud = $this->MatchReg('/\\G(U\+[0-9a-fA-F?]+)(\-[0-9a-fA-F?]+)?/');
-		if( $ud ){
-			return $this->NewObj1('Less_Tree_UnicodeDescriptor', $ud[0]);
-		}
-	}
-
-
-	//
-	// JavaScript code to be evaluated
-	//
-	//	 `window.location.href`
-	//
-	private function parseEntitiesJavascript(){
-		$e = false;
-		$j = $this->pos;
-		if( $this->input[$j] === '~' ){
-			$j++;
-			$e = true;
-		}
-		if( $this->input[$j] !== '`' ){
-			return;
-		}
-		if( $e ){
-			$this->MatchChar('~');
-		}
-		$str = $this->MatchReg('/\\G`([^`]*)`/');
-		if( $str ){
-			return $this->NewObj3('Less_Tree_Javascript', array($str[1], $this->pos, $e));
-		}
-	}
-
-
-	//
-	// The variable part of a variable definition. Used in the `rule` parser
-	//
-	//	 @fink:
-	//
-	private function parseVariable(){
-		if ($this->PeekChar('@') && ($name = $this->MatchReg('/\\G(@[\w-]+)\s*:/'))) {
-			return $name[1];
-		}
-	}
-
-
-	//
-	// The variable part of a variable definition. Used in the `rule` parser
-	//
-	// @fink();
-	//
-	private function parseRulesetCall(){
-
-		if( $this->input[$this->pos] === '@' && ($name = $this->MatchReg('/\\G(@[\w-]+)\s*\(\s*\)\s*;/')) ){
-			return $this->NewObj1('Less_Tree_RulesetCall', $name[1] );
-		}
-	}
-
-
-	//
-	// extend syntax - used to extend selectors
-	//
-	function parseExtend($isRule = false){
-
-		$index = $this->pos;
-		$extendList = array();
-
-
-		if( !$this->MatchReg( $isRule ? '/\\G&:extend\(/' : '/\\G:extend\(/' ) ){ return; }
-
-		do{
-			$option = null;
-			$elements = array();
-			while( true ){
-				$option = $this->MatchReg('/\\G(all)(?=\s*(\)|,))/');
-				if( $option ){ break; }
-				$e = $this->parseElement();
-				if( !$e ){ break; }
-				$elements[] = $e;
-			}
-
-			if( $option ){
-				$option = $option[1];
-			}
-
-			$extendList[] = $this->NewObj3('Less_Tree_Extend', array( $this->NewObj1('Less_Tree_Selector',$elements), $option, $index ));
-
-		}while( $this->MatchChar(",") );
-
-		$this->expect('/\\G\)/');
-
-		if( $isRule ){
-			$this->expect('/\\G;/');
-		}
-
-		return $extendList;
-	}
-
-
-	//
-	// A Mixin call, with an optional argument list
-	//
-	//	 #mixins > .square(#fff);
-	//	 .rounded(4px, black);
-	//	 .button;
-	//
-	// The `while` loop is there because mixins can be
-	// namespaced, but we only support the child and descendant
-	// selector for now.
-	//
-	private function parseMixinCall(){
-
-		$char = $this->input[$this->pos];
-		if( $char !== '.' && $char !== '#' ){
-			return;
-		}
-
-		$index = $this->pos;
-		$this->save(); // stop us absorbing part of an invalid selector
-
-		$elements = $this->parseMixinCallElements();
-
-		if( $elements ){
-
-			if( $this->MatchChar('(') ){
-				$returned = $this->parseMixinArgs(true);
-				$args = $returned['args'];
-				$this->expectChar(')');
-			}else{
-				$args = array();
-			}
-
-			$important = $this->parseImportant();
-
-			if( $this->parseEnd() ){
+		if ( $this->peekChar( '@' ) ) {
+			$name = $this->matchReg( '/\\G@@?[\w-]+/' );
+			if ( $name ) {
+				$ch = $this->input[ $this->pos ] ?? '';
+				$prevChar = $this->input[ $this->pos - 1 ] ?? '';
+				if ( $ch === '(' || ( $ch === '[' && !preg_match( '/\s/', $prevChar, $match ) ) ) {
+					// this may be a VariableCall lookup
+					$result = $this->parseVariableCall( $name );
+					if ( $result ) {
+						$this->forget();
+						return $result;
+					}
+				}
 				$this->forget();
-				return $this->NewObj5('Less_Tree_Mixin_Call', array( $elements, $args, $index, $this->env->currentFileInfo, $important));
+				return new Less_Tree_Variable( $name, $index, $this->env->currentFileInfo );
 			}
 		}
 
 		$this->restore();
 	}
 
+	/**
+	 * A variable entity using the protective `{}` e.g. `@{var}`.
+	 *
+	 * @return Less_Tree_Variable|null
+	 */
+	private function parseEntitiesVariableCurly() {
+		$index = $this->pos;
 
-	private function parseMixinCallElements(){
-		$elements = array();
-		$c = null;
-
-		while( true ){
-			$elemIndex = $this->pos;
-			$e = $this->MatchReg('/\\G[#.](?:[\w-]|\\\\(?:[A-Fa-f0-9]{1,6} ?|[^A-Fa-f0-9]))+/');
-			if( !$e ){
-				break;
+		if ( $this->input_len > ( $this->pos + 1 ) && $this->input[$this->pos] === '@' ) {
+			$curly = $this->matchReg( '/\\G@\{([\w-]+)\}/' );
+			if ( $curly ) {
+				return new Less_Tree_Variable( '@' . $curly[1], $index, $this->env->currentFileInfo );
 			}
-			$elements[] = $this->NewObj4('Less_Tree_Element', array($c, $e[0], $elemIndex, $this->env->currentFileInfo));
-			$c = $this->MatchChar('>');
 		}
-
-		return $elements;
 	}
 
+	/**
+	 * A Property accessor, such as `$color`, in
+	 *
+	 *   background-color: $color
+	 */
+	private function parseEntitiesProperty() {
+		$index = $this->pos;
 
+		if ( ( $this->input[$this->pos] ?? '' ) === '$' ) {
+			$name = $this->matchReg( '/\\G\$[\w-]+/' );
+			if ( $name ) {
+				return new Less_Tree_Property( $name, $index, $this->env->currentFileInfo );
+			}
+		}
+	}
+
+	// A property entity useing the protective {} e.g. @{prop}
+	private function parseEntitiesPropertyCurly() {
+		$index = $this->pos;
+
+		if ( $this->input[$this->pos] === '$' ) {
+			$curly = $this->matchReg( '/\\G@\{([\w-]+)\}/' );
+			if ( $curly ) {
+				return new Less_Tree_Property( "$" . $curly[1], $index, $this->env->currentFileInfo );
+			}
+		}
+	}
 
 	/**
-	 * @param boolean $isCall
+	 * A Hexadecimal color
+	 *
+	 *	 #4F3C2F
+	 *
+	 * `rgb` and `hsl` colors are parsed through the `entities.call` parser.
+	 *
+	 * @return Less_Tree_Color|null
+	 * @see less-3.13.1.js#parsers.entities.color
 	 */
-	private function parseMixinArgs( $isCall ){
-		$expressions = array();
-		$argsSemiColon = array();
+	private function parseEntitiesColor() {
+		$this->save();
+		if ( $this->peekChar( '#' ) ) {
+			$rgb = $this->matchReg( '/\\G#([A-Fa-f0-9]{8}|[A-Fa-f0-9]{6}|[A-Fa-f0-9]{3,4})([\w.#\[])?/' );
+			if ( $rgb && !isset( $rgb[2] ) ) {
+				$this->forget();
+				return new Less_Tree_Color( $rgb[1], null, $rgb[0] );
+			}
+		}
+		$this->restore();
+	}
+
+	/**
+	 * A Dimension, that is, a number and a unit
+	 *
+	 *	 0.5em 95%
+	 *
+	 * @return Less_Tree_Dimension|null
+	 * @see less-3.13.1.js#parsers.entities.dimension
+	 */
+	private function parseEntitiesDimension() {
+		// Optimization: Inlined version of Less.js parserInput.peekNotNumeric
+		static $CHARCODE_COMMA = 44;
+		static $CHARCODE_FORWARD_SLASH = 47;
+		static $CHARCODE_PLUS = 43;
+		static $CHARCODE_9 = 57;
+		$c = isset( $this->input[$this->pos] ) ? ord( $this->input[$this->pos] ) : 0;
+		// Is the first char of the dimension 0-9, '.', '+' or '-'
+		$peekNotNumeric = ( $c > $CHARCODE_9 || $c < $CHARCODE_PLUS ) || $c === $CHARCODE_FORWARD_SLASH || $c === $CHARCODE_COMMA;
+
+		if ( $peekNotNumeric ) {
+			return;
+		}
+		$value = $this->matchReg( '/\\G([+-]?\d*\.?\d+)(%|[a-z_]+)?/i' );
+		if ( $value ) {
+			return new Less_Tree_Dimension( $value[1], $value[2] ?? null );
+		}
+	}
+
+	/**
+	 * A unicode descriptor, as is used in unicode-range
+	 *
+	 * U+0?? or U+00A1-00A9
+	 *
+	 * @return Less_Tree_UnicodeDescriptor|null
+	 */
+	private function parseUnicodeDescriptor() {
+		// Optimization: Hardcode first char, to avoid matchReg() cost for common case
+		$char = $this->input[$this->pos] ?? null;
+		if ( $char !== 'U' ) {
+			return;
+		}
+
+		$ud = $this->matchReg( '/\\G(U\+[0-9a-fA-F?]+)(\-[0-9a-fA-F?]+)?/' );
+		if ( $ud ) {
+			return new Less_Tree_UnicodeDescriptor( $ud[0] );
+		}
+	}
+
+	/**
+	 * JavaScript code to be evaluated
+	 *
+	 *	 `window.location.href`
+	 *
+	 * @return Less_Tree_JavaScript|null
+	 * @see less-3.13.1.js#parsers.entities.javascript
+	 */
+	private function parseEntitiesJavascript() {
+		// Optimization: Hardcode first char, to avoid save()/restore() overhead
+		// Optimization: Inline matchChar(), with skipWhitespace(1) below
+		$char = $this->input[$this->pos] ?? null;
+		$isEscaped = $char === '~';
+		if ( !$isEscaped && $char !== '`' ) {
+			return;
+		}
+
+		$index = $this->pos;
+		$this->save();
+
+		if ( $isEscaped ) {
+			$this->skipWhitespace( 1 );
+			$char = $this->input[$this->pos] ?? null;
+			if ( $char !== '`' ) {
+				$this->restore();
+				return;
+			}
+		}
+
+		$this->skipWhitespace( 1 );
+		$js = $this->matchReg( '/\\G[^`]*`/' );
+		if ( $js ) {
+			$this->forget();
+			return new Less_Tree_JavaScript( substr( $js, 0, -1 ), $isEscaped, $index );
+		}
+		$this->restore();
+	}
+
+	// The variable part of a variable definition. Used in the `rule` parser
+	//
+	// @fink:
+	//
+	// @see less-3.13.1.js#parsers.variable
+	private function parseVariable() {
+		if ( $this->peekChar( '@' ) ) {
+			$name = $this->matchReg( '/\\G(@[\w-]+)\s*:/' );
+			if ( $name ) {
+				return $name[1];
+			}
+		}
+	}
+
+	// Call a variable value to retrieve a detached ruleset
+	// or a value from a detached ruleset's rules.
+	//
+	//     @fink();
+	//     @fink;
+	//     color: @fink[@color];
+	//
+	// @see less-3.13.1.js#parsers.variableCall
+	private function parseVariableCall( $parsedName = null ) {
+		$i = $this->pos;
+		$inValue = (bool)$parsedName;
+
+		if ( $parsedName === null && !$this->peekChar( '@' ) ) {
+			return;
+		}
+		$this->save();
+		$name = $parsedName ?? $this->matchReg( '/\\G(@[\w-]+)(\(\s*\))?/' );
+		if ( $name === null ) {
+			$this->restore();
+			return;
+		}
+
+		$lookups = $this->parseMixinRuleLookups();
+		if ( !$lookups && (
+			( $inValue && $this->matchStr( '()' ) !== '()' ) || ( ( $name[2] ?? '' ) !== '()' ) ) ) {
+			// Restore error mesage: 'Missing \'[...]\' lookup in variable call'
+			$this->restore();
+			return;
+		}
+		if ( !$inValue ) {
+			$name = $name[1];
+		}
+
+		$call = new Less_Tree_VariableCall( $name, $i, $this->env->currentFileInfo );
+		if ( !$inValue && $this->parseEnd() ) {
+			$this->forget();
+			return $call;
+		} else {
+			$this->forget();
+			return new Less_Tree_NamespaceValue( $call, $lookups, $i, $this->env->currentFileInfo );
+		}
+	}
+
+	//
+	// extend syntax - used to extend selectors
+	//
+	// @see less-2.5.3.js#parsers.extend
+	private function parseExtend( $isRule = false ) {
+		$index = $this->pos;
+		$extendList = [];
+
+		if ( !$this->matchStr( $isRule ? '&:extend(' : ':extend(' ) ) {
+			return;
+		}
+
+		do {
+			$option = null;
+			$elements = [];
+			while ( true ) {
+				$option = $this->matchReg( '/\\G(all)(?=\s*(\)|,))/' );
+				if ( $option ) {
+					break;
+				}
+				$e = $this->parseElement();
+				if ( !$e ) {
+					break;
+				}
+				$elements[] = $e;
+			}
+
+			if ( $option ) {
+				$option = $option[1];
+			}
+
+			$extendList[] = new Less_Tree_Extend( new Less_Tree_Selector( $elements ), $option, $index );
+
+		} while ( $this->matchChar( "," ) );
+
+		$this->expect( '/\\G\)/' );
+
+		if ( $isRule ) {
+			$this->expect( '/\\G;/' );
+		}
+
+		return $extendList;
+	}
+
+	//
+	// A Mixin call, with an optional argument list
+	//
+	//	 #mixins > .square(#fff);
+	//	 #mixins.square(#fff);
+	//	 .rounded(4px, black);
+	//	 .button;
+	//
+	// We can lookup / return a value using the lookup syntax:
+	//
+	//     color: #mixin.square(#fff)[@color];
+	//
+	// The `while` loop is there because mixins can be
+	// namespaced, but we only support the child and descendant
+	// selector for now.
+	//
+	// @see less-3.13.1.js#parsers.mixin.call
+	//
+	private function parseMixinCall( $inValue, $getLookup = null ) {
+		$s = $this->input[$this->pos] ?? null;
+		$important = false;
+		$lookups = null;
+		$index = $this->pos;
+		$args = [];
+		$hasParens = false;
+		if ( $s !== '.' && $s !== '#' ) {
+			return;
+		}
+
+		$this->save(); // stop us absorbing part of an invalid selector
+		$elements = $this->parseMixinCallElements();
+
+		if ( $elements ) {
+			if ( $this->matchChar( '(' ) ) {
+				$args = ( $this->parseMixinArgs( true ) )['args'];
+				$this->expectChar( ')' );
+				$hasParens = true;
+			}
+			if ( $getLookup !== false ) {
+				$lookups = $this->parseMixinRuleLookups();
+			}
+			if ( $getLookup === true && $lookups === null ) {
+				$this->restore();
+				return;
+			}
+			if ( $inValue && !$lookups && !$hasParens ) {
+				// This isn't a valid in-value mixin call
+				$this->restore();
+				return;
+			}
+
+			if ( !$inValue && $this->parseImportant() ) {
+				$important = true;
+			}
+
+			if ( $inValue || $this->parseEnd() ) {
+				$this->forget();
+				$mixin = new Less_Tree_Mixin_Call(
+					$elements,
+					$args,
+					$index,
+					$this->env->currentFileInfo,
+					!$lookups && $important
+				);
+				if ( $lookups ) {
+					return new Less_Tree_NamespaceValue( $mixin, $lookups );
+				} else {
+					return $mixin;
+				}
+			}
+		}
+
+		$this->restore();
+	}
+
+	/**
+	 * Matching elements for mixins
+	 * (Start with . or # and can have > )
+	 * @see less-3.13.1.js#parsers.mixin.elements
+	 */
+	private function parseMixinCallElements() {
+		$elements = [];
+		$c = null;
+
+		while ( true ) {
+			$elemIndex = $this->pos;
+			$e = $this->matchReg( '/\\G[#.](?:[\w-]|\\\\(?:[A-Fa-f0-9]{1,6} ?|[^A-Fa-f0-9]))+/' );
+			if ( !$e ) {
+				break;
+			}
+			$elements[] = new Less_Tree_Element( $c, $e, $elemIndex, $this->env->currentFileInfo );
+			$c = $this->matchChar( '>' );
+		}
+
+		return $elements ?: null;
+	}
+
+	/**
+	 * @param bool $isCall
+	 * @return array{args:array<array{name?:string,value?:mixed,variadic?:bool}>,variadic:bool}
+	 * @see less-2.5.3.js#parsers.mixin.args
+	 */
+	private function parseMixinArgs( $isCall ) {
+		$expressions = [];
+		$argsSemiColon = [];
 		$isSemiColonSeperated = null;
-		$argsComma = array();
+		$argsComma = [];
 		$expressionContainsNamed = null;
 		$name = null;
-		$returner = array('args'=>array(), 'variadic'=> false);
+		$returner = [ 'args' => [], 'variadic' => false ];
+		$expand = false;
 
 		$this->save();
 
-		while( true ){
-			if( $isCall ){
-				$arg = $this->MatchFuncs( array( 'parseDetachedRuleset','parseExpression' ) );
+		while ( true ) {
+			if ( $isCall ) {
+				$arg = $this->parseDetachedRuleset() ?? $this->parseExpression();
 			} else {
-				$this->parseComments();
-				if( $this->input[ $this->pos ] === '.' && $this->MatchReg('/\\G\.{3}/') ){
+				$this->commentStore = [];
+				if ( $this->input[ $this->pos ] === '.' && $this->matchStr( '...' ) ) {
 					$returner['variadic'] = true;
-					if( $this->MatchChar(";") && !$isSemiColonSeperated ){
+					if ( $this->matchChar( ";" ) && !$isSemiColonSeperated ) {
 						$isSemiColonSeperated = true;
 					}
 
-					if( $isSemiColonSeperated ){
-						$argsSemiColon[] = array('variadic'=>true);
-					}else{
-						$argsComma[] = array('variadic'=>true);
+					if ( $isSemiColonSeperated ) {
+						$argsSemiColon[] = [ 'variadic' => true ];
+					} else {
+						$argsComma[] = [ 'variadic' => true ];
 					}
 					break;
 				}
-				$arg = $this->MatchFuncs( array('parseEntitiesVariable','parseEntitiesLiteral','parseEntitiesKeyword') );
+				$arg = $this->parseEntitiesVariable()
+					?? $this->parseEntitiesProperty()
+					?? $this->parseEntitiesLiteral()
+					?? $this->parseEntitiesKeyword();
 			}
 
-			if( !$arg ){
+			if ( !$arg ) {
 				break;
 			}
 
-
 			$nameLoop = null;
-			if( $arg instanceof Less_Tree_Expression ){
+			if ( $arg instanceof Less_Tree_Expression ) {
 				$arg->throwAwayComments();
 			}
 			$value = $arg;
 			$val = null;
 
-			if( $isCall ){
+			if ( $isCall ) {
 				// Variable
-				if( property_exists($arg,'value') && count($arg->value) == 1 ){
+				if ( $value instanceof Less_Tree_Expression && count( $arg->value ) == 1 ) {
 					$val = $arg->value[0];
 				}
 			} else {
 				$val = $arg;
 			}
 
+			if ( $val instanceof Less_Tree_Variable || $val instanceof Less_Tree_Property ) {
 
-			if( $val instanceof Less_Tree_Variable ){
-
-				if( $this->MatchChar(':') ){
-					if( $expressions ){
-						if( $isSemiColonSeperated ){
-							$this->Error('Cannot mix ; and , as delimiter types');
+				if ( $this->matchChar( ':' ) ) {
+					if ( $expressions ) {
+						if ( $isSemiColonSeperated ) {
+							$this->Error( 'Cannot mix ; and , as delimiter types' );
 						}
 						$expressionContainsNamed = true;
 					}
@@ -1592,77 +1925,121 @@ class Less_Parser{
 					// we do not support setting a ruleset as a default variable - it doesn't make sense
 					// However if we do want to add it, there is nothing blocking it, just don't error
 					// and remove isCall dependency below
-					$value = null;
-					if( $isCall ){
-						$value = $this->parseDetachedRuleset();
-					}
-					if( !$value ){
-						$value = $this->parseExpression();
-					}
+					$value = $this->parseDetachedRuleset() ?? $this->parseExpression();
 
-					if( !$value ){
-						if( $isCall ){
-							$this->Error('could not understand value for named argument');
+					if ( !$value ) {
+						if ( $isCall ) {
+							$this->Error( 'could not understand value for named argument' );
 						} else {
 							$this->restore();
-							$returner['args'] = array();
+							$returner['args'] = [];
 							return $returner;
 						}
 					}
 
-					$nameLoop = ($name = $val->name);
-				}elseif( !$isCall && $this->MatchReg('/\\G\.{3}/') ){
-					$returner['variadic'] = true;
-					if( $this->MatchChar(";") && !$isSemiColonSeperated ){
-						$isSemiColonSeperated = true;
+					$nameLoop = ( $name = $val->name );
+				} elseif ( $this->matchStr( '...' ) ) {
+					if ( !$isCall ) {
+						$returner['variadic'] = true;
+						if ( $this->matchChar( ";" ) && !$isSemiColonSeperated ) {
+							$isSemiColonSeperated = true;
+						}
+						if ( $isSemiColonSeperated ) {
+							$argsSemiColon[] = [ 'name' => $arg->name, 'variadic' => true ];
+						} else {
+							$argsComma[] = [ 'name' => $arg->name, 'variadic' => true ];
+						}
+						break;
+					} else {
+						$expand = true;
 					}
-					if( $isSemiColonSeperated ){
-						$argsSemiColon[] = array('name'=> $arg->name, 'variadic' => true);
-					}else{
-						$argsComma[] = array('name'=> $arg->name, 'variadic' => true);
-					}
-					break;
-				}elseif( !$isCall ){
+				} elseif ( !$isCall ) {
 					$name = $nameLoop = $val->name;
 					$value = null;
 				}
 			}
 
-			if( $value ){
+			if ( $value ) {
 				$expressions[] = $value;
 			}
 
-			$argsComma[] = array('name'=>$nameLoop, 'value'=>$value );
+			$argsComma[] = [ 'name' => $nameLoop, 'value' => $value, 'expand' => $expand ];
 
-			if( $this->MatchChar(',') ){
+			if ( $this->matchChar( ',' ) ) {
 				continue;
 			}
 
-			if( $this->MatchChar(';') || $isSemiColonSeperated ){
+			if ( $this->matchChar( ';' ) || $isSemiColonSeperated ) {
 
-				if( $expressionContainsNamed ){
-					$this->Error('Cannot mix ; and , as delimiter types');
+				if ( $expressionContainsNamed ) {
+					$this->Error( 'Cannot mix ; and , as delimiter types' );
 				}
 
 				$isSemiColonSeperated = true;
 
-				if( count($expressions) > 1 ){
-					$value = $this->NewObj1('Less_Tree_Value', $expressions);
+				if ( count( $expressions ) > 1 ) {
+					$value = new Less_Tree_Value( $expressions );
 				}
-				$argsSemiColon[] = array('name'=>$name, 'value'=>$value );
+				$argsSemiColon[] = [ 'name' => $name, 'value' => $value, 'expand' => $expand ];
 
 				$name = null;
-				$expressions = array();
+				$expressions = [];
 				$expressionContainsNamed = false;
 			}
 		}
 
 		$this->forget();
-		$returner['args'] = ($isSemiColonSeperated ? $argsSemiColon : $argsComma);
+		$returner['args'] = ( $isSemiColonSeperated ? $argsSemiColon : $argsComma );
 		return $returner;
 	}
 
+	/**
+	 * @see less-3.13.1.js#parsers.mixin.ruleLookups
+	 */
+	private function parseMixinRuleLookups() {
+		$lookups = [];
 
+		if ( !$this->peekChar( '[' ) ) {
+			return;
+		}
+
+		while ( true ) {
+			$this->save();
+			$rule = $this->parseLookupValue();
+			if ( !$rule && $rule !== '' ) {
+				$this->restore();
+				break;
+			}
+			$lookups[] = $rule;
+			$this->forget();
+		}
+		if ( $lookups ) {
+			return $lookups;
+		}
+	}
+
+	/**
+	 * @see less-3.13.1.js#parsers.mixin.lookupValue
+	 */
+	private function parseLookupValue() {
+		$this->save();
+
+		if ( !$this->matchChar( '[' ) ) {
+			$this->restore();
+			return;
+		}
+		$name = $this->matchReg( "/\\G(?:[@\$]{0,2})[_a-zA-Z0-9-]*/" );
+
+		if ( !$this->matchChar( ']' ) ) {
+			$this->restore();
+			return;
+		}
+		if ( $name || $name === '' ) {
+			$this->forget();
+			return $name;
+		}
+		$this->restore();
+	}
 
 	//
 	// A Mixin definition, with a list of parameters
@@ -1683,52 +2060,51 @@ class Less_Parser{
 	// Once we've got our params list, and a closing `)`, we parse
 	// the `{...}` block.
 	//
-	private function parseMixinDefinition(){
+	// @see less-2.5.3.js#parsers.mixin.definition
+	private function parseMixinDefinition() {
 		$cond = null;
 
-		$char = $this->input[$this->pos];
-		if( ($char !== '.' && $char !== '#') || ($char === '{' && $this->PeekReg('/\\G[^{]*\}/')) ){
+		$char = $this->input[$this->pos] ?? null;
+		// TODO: Less.js doesn't limit this to $char == '{'.
+		if ( ( $char !== '.' && $char !== '#' ) || ( $char === '{' && $this->peekReg( '/\\G[^{]*\}/' ) ) ) {
 			return;
 		}
 
 		$this->save();
 
-		$match = $this->MatchReg('/\\G([#.](?:[\w-]|\\\(?:[A-Fa-f0-9]{1,6} ?|[^A-Fa-f0-9]))+)\s*\(/');
-		if( $match ){
+		$match = $this->matchReg( '/\\G([#.](?:[\w-]|\\\(?:[A-Fa-f0-9]{1,6} ?|[^A-Fa-f0-9]))+)\s*\(/' );
+		if ( $match ) {
 			$name = $match[1];
 
 			$argInfo = $this->parseMixinArgs( false );
 			$params = $argInfo['args'];
 			$variadic = $argInfo['variadic'];
 
-
 			// .mixincall("@{a}");
 			// looks a bit like a mixin definition..
 			// also
 			// .mixincall(@a: {rule: set;});
 			// so we have to be nice and restore
-			if( !$this->MatchChar(')') ){
-				$this->furthest = $this->pos;
+			if ( !$this->matchChar( ')' ) ) {
 				$this->restore();
 				return;
 			}
 
+			$this->commentStore = [];
 
-			$this->parseComments();
-
-			if ($this->MatchReg('/\\Gwhen/')) { // Guard
-				$cond = $this->expect('parseConditions', 'Expected conditions');
+			if ( $this->matchStr( 'when' ) ) { // Guard
+				$cond = $this->parseConditions() ?? $this->Error( 'Expected conditions' );
 			}
 
 			$ruleset = $this->parseBlock();
 
-			if( is_array($ruleset) ){
+			if ( $ruleset !== null ) {
 				$this->forget();
-				return $this->NewObj5('Less_Tree_Mixin_Definition', array( $name, $params, $ruleset, $cond, $variadic));
+				return new Less_Tree_Mixin_Definition( $name, $params, $ruleset, $cond, $variadic );
 			}
 
 			$this->restore();
-		}else{
+		} else {
 			$this->forget();
 		}
 	}
@@ -1737,18 +2113,25 @@ class Less_Parser{
 	// Entities are the smallest recognized token,
 	// and can be found inside a rule's value.
 	//
-	private function parseEntity(){
-
-		return $this->MatchFuncs( array('parseEntitiesLiteral','parseEntitiesVariable','parseEntitiesUrl','parseEntitiesCall','parseEntitiesKeyword','parseEntitiesJavascript','parseComment') );
+	private function parseEntity() {
+		return $this->parseComment() ??
+			$this->parseEntitiesLiteral() ??
+			$this->parseEntitiesVariable() ??
+			$this->parseEntitiesUrl() ??
+			$this->parseEntitiesProperty() ??
+			$this->parseEntitiesCall() ??
+			$this->parseEntitiesKeyword() ??
+			$this->parseMixinCall( true ) ??
+			$this->parseEntitiesJavascript();
 	}
 
 	//
-	// A Rule terminator. Note that we use `peek()` to check for '}',
+	// A Declaration terminator. Note that we use `peek()` to check for '}',
 	// because the `block` rule will be expecting it, but we still need to make sure
 	// it's there, if ';' was omitted.
 	//
-	private function parseEnd(){
-		return $this->MatchChar(';') || $this->PeekChar('}');
+	private function parseEnd() {
+		return $this->matchChar( ';' ) || $this->peekChar( '}' );
 	}
 
 	//
@@ -1756,62 +2139,67 @@ class Less_Parser{
 	//
 	//	 alpha(opacity=88)
 	//
-	private function parseAlpha(){
-
-		if ( ! $this->MatchReg('/\\G\(opacity=/i')) {
+	// @see less-3.13.1.js#parsers.ieAlpha
+	private function parseAlpha() {
+		if ( !$this->matchReg( '/\\Gopacity=/i' ) ) {
 			return;
 		}
 
-		$value = $this->MatchReg('/\\G[0-9]+/');
-		if( $value ){
-			$value = $value[0];
-		}else{
-			$value = $this->parseEntitiesVariable();
-			if( !$value ){
-				return;
-			}
+		$value = $this->matchReg( '/\\G[0-9]+/' );
+		if ( $value === null ) {
+			$value = $this->parseEntitiesVariable() ?? $this->Error( 'Could not parse alpha' );
+			$value = "@{" . substr( $value->name, 1 ) . "}";
 		}
 
-		$this->expectChar(')');
-		return $this->NewObj1('Less_Tree_Alpha',$value);
+		$this->expectChar( ')' );
+		return new Less_Tree_Quoted( '', "alpha(opacity=" . $value . ")" );
 	}
 
-
-	//
-	// A Selector Element
-	//
-	//	 div
-	//	 + h1
-	//	 #socks
-	//	 input[type="text"]
-	//
-	// Elements are the building blocks for Selectors,
-	// they are made out of a `Combinator` (see combinator rule),
-	// and an element name, such as a tag a class, or `*`.
-	//
-	private function parseElement(){
+	/**
+	 * A Selector Element
+	 *
+	 *	 div
+	 *	 + h1
+	 *	 #socks
+	 *	 input[type="text"]
+	 *
+	 * Elements are the building blocks for Selectors,
+	 * they are made out of a `Combinator` (see combinator rule),
+	 * and an element name, such as a tag a class, or `*`.
+	 *
+	 * @return Less_Tree_Element|null
+	 * @see less-2.5.3.js#parsers.element
+	 */
+	private function parseElement() {
 		$c = $this->parseCombinator();
 		$index = $this->pos;
 
-		$e = $this->match( array('/\\G(?:\d+\.\d+|\d+)%/', '/\\G(?:[.#]?|:*)(?:[\w-]|[^\x00-\x9f]|\\\\(?:[A-Fa-f0-9]{1,6} ?|[^A-Fa-f0-9]))+/',
-			'#*', '#&', 'parseAttribute', '/\\G\([^()@]+\)/', '/\\G[\.#](?=@)/', 'parseEntitiesVariableCurly') );
+		$e = $this->matchReg( '/\\G(?:\d+\.\d+|\d+)%/' )
+			?? $this->matchReg( '/\\G(?:[.#]?|:*)(?:[\w-]|[^\x00-\x9f]|\\\\(?:[A-Fa-f0-9]{1,6} ?|[^A-Fa-f0-9]))+/' )
+			?? $this->matchChar( '*' )
+			?? $this->matchChar( '&' )
+			?? $this->parseAttribute()
+			?? $this->matchReg( '/\\G\([^&()@]+\)/' )
+			?? $this->matchReg( '/\\G[\.#:](?=@)/' )
+			?? $this->parseEntitiesVariableCurly();
 
-		if( is_null($e) ){
+		if ( $e === null ) {
 			$this->save();
-			if( $this->MatchChar('(') ){
-				if( ($v = $this->parseSelector()) && $this->MatchChar(')') ){
-					$e = $this->NewObj1('Less_Tree_Paren',$v);
+			if ( $this->matchChar( '(' ) ) {
+				$v = $this->parseSelector();
+				if ( $v && $this->matchChar( ')' ) ) {
+					$e = new Less_Tree_Paren( $v );
 					$this->forget();
-				}else{
+				} else {
 					$this->restore();
 				}
-			}else{
+			} else {
 				$this->forget();
 			}
 		}
 
-		if( !is_null($e) ){
-			return $this->NewObj4('Less_Tree_Element',array( $c, $e, $index, $this->env->currentFileInfo));
+		if ( $e !== null ) {
+			return new Less_Tree_Element( $c, $e, $index, $this->env->currentFileInfo );
 		}
 	}
 
@@ -1823,47 +2211,65 @@ class Less_Parser{
 	// as it's an empty space. We have to check the previous character
 	// in the input, to see if it's a ` ` character.
 	//
-	private function parseCombinator(){
-		if( $this->pos < $this->input_len ){
+	// @see less-2.5.3.js#parsers.combinator
+	private function parseCombinator() {
+		if ( $this->pos < $this->input_len ) {
 			$c = $this->input[$this->pos];
-			if ($c === '>' || $c === '+' || $c === '~' || $c === '|' || $c === '^' ){
+			if ( $c === '/' ) {
+				$this->save();
+				$slashedCombinator = $this->matchReg( '/\\G\/[a-z]+\//i' );
+				if ( $slashedCombinator ) {
+					$this->forget();
+					return $slashedCombinator;
+				}
+				$this->restore();
+			}
+
+			// TODO: Figure out why less.js also handles '/' here, and implement with regression test.
+			if ( $c === '>' || $c === '+' || $c === '~' || $c === '|' || $c === '^' ) {
 
 				$this->pos++;
-				if( $this->input[$this->pos] === '^' ){
+				if ( $c === '^' && $this->input[$this->pos] === '^' ) {
 					$c = '^^';
 					$this->pos++;
 				}
 
-				$this->skipWhitespace(0);
+				$this->skipWhitespace( 0 );
 
 				return $c;
 			}
 
-			if( $this->pos > 0 && $this->isWhitespace(-1) ){
+			if ( $this->pos > 0 && $this->isWhitespace( -1 ) ) {
 				return ' ';
 			}
 		}
 	}
 
-	//
-	// A CSS selector (see selector below)
-	// with less extensions e.g. the ability to extend and guard
-	//
-	private function parseLessSelector(){
-		return $this->parseSelector(true);
+	/**
+	 * A CSS selector (see selector below)
+	 * with less extensions e.g. the ability to extend and guard
+	 *
+	 * @return Less_Tree_Selector|null
+	 * @see less-2.5.3.js#parsers.lessSelector
+	 */
+	private function parseLessSelector() {
+		return $this->parseSelector( true );
 	}
 
-	//
-	// A CSS Selector
-	//
-	//	 .class > div + h1
-	//	 li a:hover
-	//
-	// Selectors are made out of one or more Elements, see above.
-	//
-	private function parseSelector( $isLess = false ){
-		$elements = array();
-		$extendList = array();
+	/**
+	 * A CSS Selector
+	 *
+	 *	 .class > div + h1
+	 *	 li a:hover
+	 *
+	 * Selectors are made out of one or more Elements, see ::parseElement.
+	 *
+	 * @return Less_Tree_Selector|null
+	 * @see less-2.5.3.js#parsers.selector
+	 */
+	private function parseSelector( $isLess = false ) {
+		$elements = [];
+		$extendList = [];
 		$condition = null;
 		$when = false;
 		$extend = false;
@@ -1871,238 +2277,375 @@ class Less_Parser{
 		$c = null;
 		$index = $this->pos;
 
-		while( ($isLess && ($extend = $this->parseExtend())) || ($isLess && ($when = $this->MatchReg('/\\Gwhen/') )) || ($e = $this->parseElement()) ){
-			if( $when ){
-				$condition = $this->expect('parseConditions', 'expected condition');
-			}elseif( $condition ){
-				//error("CSS guard can only be used at the end of selector");
-			}elseif( $extend ){
-				$extendList = array_merge($extendList,$extend);
-			}else{
-				//if( count($extendList) ){
+		// phpcs:ignore Generic.CodeAnalysis.AssignmentInCondition
+		while ( ( $isLess && ( $extend = $this->parseExtend() ) ) || ( $isLess && ( $when = $this->matchStr( 'when' ) ) ) || ( $e = $this->parseElement() ) ) {
+			if ( $when ) {
+				$condition = $this->parseConditions() ?? $this->Error( 'Expected condition' );
+			} elseif ( $condition ) {
+				// error("CSS guard can only be used at the end of selector");
+			} elseif ( $extend ) {
+				$extendList = array_merge( $extendList, $extend );
+			} else {
+				// if( count($extendList) ){
 				//error("Extend can only be used at the end of selector");
 				//}
-				if( $this->pos < $this->input_len ){
+				if ( $this->pos < $this->input_len ) {
 					$c = $this->input[ $this->pos ];
 				}
-				$elements[] = $e;
+				if ( $e !== null ) {
+					$elements[] = $e;
+				}
 				$e = null;
 			}
 
-			if( $c === '{' || $c === '}' || $c === ';' || $c === ',' || $c === ')') { break; }
+			if ( $c === '{' || $c === '}' || $c === ';' || $c === ',' || $c === ')' ) {
+				break;
+			}
 		}
 
-		if( $elements ){
-			return $this->NewObj5('Less_Tree_Selector',array($elements, $extendList, $condition, $index, $this->env->currentFileInfo));
+		if ( $elements ) {
+			return new Less_Tree_Selector( $elements, $extendList, $condition, $index, $this->env->currentFileInfo );
 		}
-		if( $extendList ) {
-			$this->Error('Extend must be used to extend a selector, it cannot be used on its own');
+		if ( $extendList ) {
+			$this->Error( 'Extend must be used to extend a selector, it cannot be used on its own' );
 		}
 	}
 
-	private function parseTag(){
-		return ( $tag = $this->MatchReg('/\\G[A-Za-z][A-Za-z-]*[0-9]?/') ) ? $tag : $this->MatchChar('*');
-	}
-
-	private function parseAttribute(){
-
+	/**
+	 * @return Less_Tree_Attribute|null
+	 * @see less-2.5.3.js#parsers.attribute
+	 */
+	private function parseAttribute() {
 		$val = null;
 
-		if( !$this->MatchChar('[') ){
+		if ( !$this->matchChar( '[' ) ) {
 			return;
 		}
 
 		$key = $this->parseEntitiesVariableCurly();
-		if( !$key ){
-			$key = $this->expect('/\\G(?:[_A-Za-z0-9-\*]*\|)?(?:[_A-Za-z0-9-]|\\\\.)+/');
+		if ( !$key ) {
+			$key = $this->expect( '/\\G(?:[_A-Za-z0-9-\*]*\|)?(?:[_A-Za-z0-9-]|\\\\.)+/' );
 		}
 
-		$op = $this->MatchReg('/\\G[|~*$^]?=/');
-		if( $op ){
-			$val = $this->match( array('parseEntitiesQuoted','/\\G[0-9]+%/','/\\G[\w-]+/','parseEntitiesVariableCurly') );
+		$op = $this->matchReg( '/\\G[|~*$^]?=/' );
+		if ( $op ) {
+			$val = $this->parseEntitiesQuoted() ?? $this->matchReg( '/\\G[0-9]+%/' ) ?? $this->matchReg( '/\\G[\w-]+/' ) ?? $this->parseEntitiesVariableCurly();
 		}
 
-		$this->expectChar(']');
+		$this->expectChar( ']' );
 
-		return $this->NewObj3('Less_Tree_Attribute',array( $key, $op === null ? null : $op[0], $val));
+		return new Less_Tree_Attribute( $key, $op, $val );
 	}
 
-	//
-	// The `block` rule is used by `ruleset` and `mixin.definition`.
-	// It's a wrapper around the `primary` rule, with added `{}`.
-	//
-	private function parseBlock(){
-		if( $this->MatchChar('{') ){
+	/**
+	 * The `block` rule is used by `ruleset` and `mixin.definition`.
+	 * It's a wrapper around the `primary` rule, with added `{}`.
+	 *
+	 * @return array<Less_Tree>|null
+	 * @see less-2.5.3.js#parsers.block
+	 */
+	private function parseBlock() {
+		if ( $this->matchChar( '{' ) ) {
 			$content = $this->parsePrimary();
-			if( $this->MatchChar('}') ){
+			if ( $this->matchChar( '}' ) ) {
 				return $content;
 			}
 		}
 	}
 
-	private function parseBlockRuleset(){
+	private function parseBlockRuleset() {
 		$block = $this->parseBlock();
-
-		if( $block ){
-			$block = $this->NewObj2('Less_Tree_Ruleset',array( null, $block));
+		if ( $block !== null ) {
+			return new Less_Tree_Ruleset( null, $block );
 		}
-
-		return $block;
 	}
 
-	private function parseDetachedRuleset(){
+	/** @return Less_Tree_DetachedRuleset|null */
+	private function parseDetachedRuleset() {
 		$blockRuleset = $this->parseBlockRuleset();
-		if( $blockRuleset ){
-			return $this->NewObj1('Less_Tree_DetachedRuleset',$blockRuleset);
+		if ( $blockRuleset ) {
+			return new Less_Tree_DetachedRuleset( $blockRuleset );
 		}
 	}
 
-	//
-	// div, .class, body > p {...}
-	//
-	private function parseRuleset(){
-		$selectors = array();
+	/**
+	 * Ruleset such as:
+	 *
+	 *     div, .class, body > p {
+	 *     }
+	 *
+	 * @return Less_Tree_Ruleset|null
+	 * @see less-2.5.3.js#parsers.ruleset
+	 */
+	private function parseRuleset() {
+		$selectors = [];
 
 		$this->save();
-
-		while( true ){
+		// TODO: missing
+		// https://github.com/less/less.js/commit/b8140d4baad18ba732e2b322d8891a9b0ff065d5#diff-cad419f131cbecb0799ee17eba9319d3ff51de09eb3876efb9e4c068c1f6025f
+		// the commit above updated the `permissive-parse.less` fixture worked on Id36e0f142d7f430603da3f0d6825aa6a0bc9b7f1
+		// and it required to add an override for permisive-parse.css.
+		// When working on parse interpolation, please make sure to remove the permissive-parse
+		// override
+		while ( true ) {
 			$s = $this->parseLessSelector();
-			if( !$s ){
+			if ( !$s ) {
 				break;
 			}
 			$selectors[] = $s;
-			$this->parseComments();
+			$this->commentStore = [];
 
-			if( $s->condition && count($selectors) > 1 ){
-				$this->Error('Guards are only currently allowed on a single selector.');
+			if ( $s->condition && count( $selectors ) > 1 ) {
+				$this->Error( 'Guards are only currently allowed on a single selector.' );
 			}
 
-			if( !$this->MatchChar(',') ){
+			if ( !$this->matchChar( ',' ) ) {
 				break;
 			}
-			if( $s->condition ){
-				$this->Error('Guards are only currently allowed on a single selector.');
+			if ( $s->condition ) {
+				$this->Error( 'Guards are only currently allowed on a single selector.' );
 			}
-			$this->parseComments();
+			$this->commentStore = [];
 		}
 
-
-		if( $selectors ){
+		if ( $selectors ) {
 			$rules = $this->parseBlock();
-			if( is_array($rules) ){
+			if ( is_array( $rules ) ) {
 				$this->forget();
-				return $this->NewObj2('Less_Tree_Ruleset',array( $selectors, $rules)); //Less_Environment::$strictImports
+				// TODO: Less_Environment::$strictImports is not yet ported
+				// It is passed here by less.js
+				return new Less_Tree_Ruleset( $selectors, $rules );
 			}
 		}
 
 		// Backtrack
-		$this->furthest = $this->pos;
 		$this->restore();
 	}
 
 	/**
 	 * Custom less.php parse function for finding simple name-value css pairs
 	 * ex: width:100px;
-	 *
 	 */
-	private function parseNameValue(){
-
+	private function parseNameValue() {
 		$index = $this->pos;
 		$this->save();
 
+		$match = $this->matchReg( '/\\G([a-zA-Z\-]+)\s*:\s*([\'"]?[#a-zA-Z0-9\-%\.,]+?[\'"]?\s*) *(! *important)?\s*([;}])/' );
+		if ( $match ) {
 
-		//$match = $this->MatchReg('/\\G([a-zA-Z\-]+)\s*:\s*((?:\'")?[a-zA-Z0-9\-% \.,!]+?(?:\'")?)\s*([;}])/');
-		$match = $this->MatchReg('/\\G([a-zA-Z\-]+)\s*:\s*([\'"]?[#a-zA-Z0-9\-%\.,]+?[\'"]?) *(! *important)?\s*([;}])/');
-		if( $match ){
-
-			if( $match[4] == '}' ){
-				$this->pos = $index + strlen($match[0])-1;
+			if ( $match[4] == '}' ) {
+				// because we will parse all comments after closing }, we need to reset the store as
+				// we're going to reset the position to closing }
+				$this->commentStore = [];
+				$this->pos = $index + strlen( $match[0] ) - 1;
+				$match[2] = rtrim( $match[2] );
 			}
 
-			if( $match[3] ){
-				$match[2] .= ' !important';
+			if ( $match[3] ) {
+				$match[2] .= $match[3];
 			}
-
-			return $this->NewObj4('Less_Tree_NameValue',array( $match[1], $match[2], $index, $this->env->currentFileInfo));
+			$this->forget();
+			return new Less_Tree_NameValue( $match[1], $match[2], $index, $this->env->currentFileInfo );
 		}
 
 		$this->restore();
 	}
 
-
-	private function parseRule( $tryAnonymous = null ){
-
+	// @see less-3.13.1.js#parsers.declaration
+	private function parseDeclaration() {
+		$value = null;
+		$index = $this->pos;
+		$hasDR = false;
+		$c = $this->input[$this->pos] ?? null;
+		$important = null;
 		$merge = false;
-		$startOfRule = $this->pos;
-
-		$c = $this->input[$this->pos];
-		if( $c === '.' || $c === '#' || $c === '&' ){
+		// TODO: Figure out why less.js also handles ':' here, and implement with regression test.
+		if ( $c === '.' || $c === '#' || $c === '&' ) {
 			return;
 		}
 
 		$this->save();
-		$name = $this->MatchFuncs( array('parseVariable','parseRuleProperty'));
+		$name = $this->parseVariable() ?? $this->parseRuleProperty();
 
-		if( $name ){
+		if ( $name ) {
+			$isVariable = is_string( $name );
 
-			$isVariable = is_string($name);
-
-			$value = null;
-			if( $isVariable ){
+			if ( $isVariable ) {
 				$value = $this->parseDetachedRuleset();
-			}
-
-			$important = null;
-			if( !$value ){
-
-				// prefer to try to parse first if its a variable or we are compressing
-				// but always fallback on the other one
-				//if( !$tryAnonymous && is_string($name) && $name[0] === '@' ){
-				if( !$tryAnonymous && (Less_Parser::$options['compress'] || $isVariable) ){
-					$value = $this->MatchFuncs( array('parseValue','parseAnonymousValue'));
-				}else{
-					$value = $this->MatchFuncs( array('parseAnonymousValue','parseValue'));
+				if ( $value ) {
+					$hasDR = true;
 				}
-
-				$important = $this->parseImportant();
-
+			}
+			$this->commentStore = [];
+			if ( !$value ) {
 				// a name returned by this.ruleProperty() is always an array of the form:
 				// [string-1, ..., string-n, ""] or [string-1, ..., string-n, "+"]
 				// where each item is a tree.Keyword or tree.Variable
-				if( !$isVariable && is_array($name) ){
-					$nm = array_pop($name);
-					if( $nm->value ){
-						$merge = $nm->value;
-					}
+				if ( !$isVariable && is_array( $name ) && count( $name ) > 1 ) {
+					$merge = array_pop( $name )->value;
+				}
+				// Custom property values get permissive parsing
+				if ( is_array( $name ) && array_key_exists( 0, $name ) // to satisfy phan
+					&& $name[0] instanceof Less_Tree_Keyword
+					&& $name[0]->value && str_starts_with( $name[0]->value, '--' ) ) {
+					$value = $this->parsePermissiveValue( [ ';', '}' ] );
+				} else {
+					// Try to store values as anonymous
+					// If we need the value later we'll re-parse it in ruleset.parseValue
+					$value = $this->parseAnonymousValue();
+				}
+
+				if ( $value ) {
+					$this->forget();
+					// anonymous values absorb the end ';' which is required for them to work
+					return new Less_Tree_Declaration(
+						$name,
+						$value,
+						false,
+						$merge,
+						$index,
+						$this->env->currentFileInfo
+					);
+				}
+				if ( !$value ) {
+					$value = $this->parseValue();
+				}
+				if ( $value ) {
+					$important = $this->parseImportant();
+				} elseif ( $isVariable ) {
+					$value = $this->parsePermissiveValue();
 				}
 			}
-
-
-			if( $value && $this->parseEnd() ){
+			if ( $value && ( $this->parseEnd() || $hasDR ) ) {
 				$this->forget();
-				return $this->NewObj6('Less_Tree_Rule',array( $name, $value, $important, $merge, $startOfRule, $this->env->currentFileInfo));
-			}else{
-				$this->furthest = $this->pos;
+				return new Less_Tree_Declaration( $name, $value, $important, $merge, $index, $this->env->currentFileInfo );
+			} else {
 				$this->restore();
-				if( $value && !$tryAnonymous ){
-					return $this->parseRule(true);
-				}
 			}
-		}else{
-			$this->forget();
+		} else {
+			$this->restore();
 		}
 	}
 
-	function parseAnonymousValue(){
-
-		if( preg_match('/\\G([^@+\/\'"*`(;{}-]*);/',$this->input, $match, 0, $this->pos) ){
-			$this->pos += strlen($match[1]);
-			return $this->NewObj1('Less_Tree_Anonymous',$match[1]);
+	/**
+	 * @see less-3.13.1.js#parsers.anonymousValue
+	 */
+	private function parseAnonymousValue() {
+		$index = $this->pos;
+		$match = $this->matchReg( '/\\G([^.#@\$+\/\'"*`(;{}-]*);/' );
+		if ( $match ) {
+			return new Less_Tree_Anonymous( $match[1], $index );
 		}
+	}
+
+	/**
+	 * Used for custom properties, at-rules, and variables (as fallback)
+	 * Parses almost anything inside of {} [] () "" blocks
+	 * until it reaches outer-most tokens.
+	 *
+	 * First, it will try to parse comments and entities to reach
+	 * the end. This is mostly like the Expression parser except no
+	 * math is allowed.
+	 *
+	 * @see less-3.13.1.js#parsers.permissiveValue
+	 * @param null|string|array $untilTokens
+	 */
+	private function parsePermissiveValue( $untilTokens = null ) {
+		$tok = $untilTokens ?? ';';
+		$index = $this->pos;
+		$result = [];
+
+		if ( is_array( $tok ) ) {
+			$testCurrentChar = static function ( $currentChar ) use ( $tok ) {
+				return in_array( $currentChar, $tok );
+			};
+		} else {
+			$testCurrentChar = static function ( $currentChar ) use ( $tok ) {
+				return $tok === $currentChar;
+			};
+		}
+
+		if ( $testCurrentChar( $this->input[$this->pos] ) ) {
+			return;
+		}
+
+		$value = [];
+		do {
+			$e = $this->parseComment();
+			if ( $e ) {
+				$value[] = $e;
+				continue;
+			}
+			$e = $this->parseEntity();
+			if ( $e ) {
+				$value[] = $e;
+			}
+			// NOTE: Comma handling backported from Less.js 4.2.1 (T386077)
+			if ( $this->peekChar( ',' ) ) {
+				$value[] = new Less_Tree_Anonymous( ',' );
+				$this->matchChar( ',' );
+			}
+		} while ( $e );
+		$done = $testCurrentChar( $this->input[$this->pos] );
+		if ( $value ) {
+			$value = new Less_Tree_Expression( $value );
+			if ( $done ) {
+				return $value;
+			} else {
+				$result[] = $value;
+			}
+			// Preserve space before $parseUntil as it will not
+			if ( $this->input[$this->pos - 1] === ' ' ) {
+				$result[] = new Less_Tree_Anonymous( ' ', $index );
+			}
+		}
+		$this->save();
+		$value = $this->parseUntil( $tok );
+
+		if ( $value ) {
+			if ( is_string( $value ) ) {
+				$this->Error( "expected '" . $value . "'" );
+			}
+			if ( count( $value ) === 1 && $value[0] === ' ' ) {
+				$this->forget();
+				return new Less_Tree_Anonymous( '', $index );
+			}
+			$valueLength = count( $value );
+			for ( $i = 0; $i < $valueLength; $i++ ) {
+				$item = $value[$i];
+				if ( is_array( $item ) ) {
+					$result[] =	new Less_Tree_Quoted(
+						$item[0],
+						$item[1],
+						true,
+						$index,
+						$this->env->currentFileInfo
+					);
+				} else {
+					if ( $i === $valueLength - 1 ) {
+						$item = trim( $item );
+					}
+					// Treat like quoted values, but replace vars like unquoted expressions
+					$quote = new Less_Tree_Quoted(
+						'\'',
+						$item,
+						true,
+						$index,
+						$this->env->currentFileInfo
+					);
+					$quote->variableRegex = '/@([\w-]+)/';
+					$quote->propRegex = '/\$([\w-]+)/';
+					$result[] = $quote;
+				}
+			}
+			$this->forget();
+			return new Less_Tree_Expression( $result, true );
+		}
+		$this->restore();
 	}
 
 	//
-	// An @import directive
+	// An @import atrule
 	//
 	//	 @import "lib";
 	//
@@ -2111,25 +2654,24 @@ class Less_Parser{
 	// file-system operation. The function used for importing is
 	// stored in `import`, which we pass to the Import constructor.
 	//
-	private function parseImport(){
-
+	private function parseImport() {
 		$this->save();
 
-		$dir = $this->MatchReg('/\\G@import?\s+/');
+		$dir = $this->matchReg( '/\\G@import?\s+/' );
 
-		if( $dir ){
+		if ( $dir ) {
 			$options = $this->parseImportOptions();
-			$path = $this->MatchFuncs( array('parseEntitiesQuoted','parseEntitiesUrl'));
+			$path = $this->parseEntitiesQuoted() ?? $this->parseEntitiesUrl();
 
-			if( $path ){
+			if ( $path ) {
 				$features = $this->parseMediaFeatures();
-				if( $this->MatchChar(';') ){
-					if( $features ){
-						$features = $this->NewObj1('Less_Tree_Value',$features);
+				if ( $this->matchChar( ';' ) ) {
+					if ( $features ) {
+						$features = new Less_Tree_Value( $features );
 					}
 
 					$this->forget();
-					return $this->NewObj5('Less_Tree_Import',array( $path, $features, $options, $this->pos, $this->env->currentFileInfo));
+					return new Less_Tree_Import( $path, $features, $options, $this->pos, $this->env->currentFileInfo );
 				}
 			}
 		}
@@ -2137,19 +2679,18 @@ class Less_Parser{
 		$this->restore();
 	}
 
-	private function parseImportOptions(){
-
-		$options = array();
+	private function parseImportOptions() {
+		$options = [];
 
 		// list of options, surrounded by parens
-		if( !$this->MatchChar('(') ){
+		if ( !$this->matchChar( '(' ) ) {
 			return $options;
 		}
-		do{
+		do {
 			$optionName = $this->parseImportOption();
-			if( $optionName ){
+			if ( $optionName ) {
 				$value = true;
-				switch( $optionName ){
+				switch ( $optionName ) {
 					case "css":
 						$optionName = "less";
 						$value = false;
@@ -2160,89 +2701,105 @@ class Less_Parser{
 						break;
 				}
 				$options[$optionName] = $value;
-				if( !$this->MatchChar(',') ){ break; }
+				if ( !$this->matchChar( ',' ) ) {
+					break;
+				}
 			}
-		}while( $optionName );
-		$this->expectChar(')');
+		} while ( $optionName );
+		$this->expectChar( ')' );
 		return $options;
 	}
 
-	private function parseImportOption(){
-		$opt = $this->MatchReg('/\\G(less|css|multiple|once|inline|reference|optional)/');
-		if( $opt ){
+	private function parseImportOption() {
+		$opt = $this->matchReg( '/\\G(less|css|multiple|once|inline|reference|optional)/' );
+		if ( $opt ) {
 			return $opt[1];
 		}
 	}
 
 	private function parseMediaFeature() {
-		$nodes = array();
+		$nodes = [];
 
-		do{
-			$e = $this->MatchFuncs(array('parseEntitiesKeyword','parseEntitiesVariable'));
-			if( $e ){
+		do {
+			$e = $this->parseEntitiesKeyword() ?? $this->parseEntitiesVariable();
+			if ( $e ) {
 				$nodes[] = $e;
-			} elseif ($this->MatchChar('(')) {
+			} elseif ( $this->matchChar( '(' ) ) {
 				$p = $this->parseProperty();
 				$e = $this->parseValue();
-				if ($this->MatchChar(')')) {
-					if ($p && $e) {
-						$r = $this->NewObj7('Less_Tree_Rule', array( $p, $e, null, null, $this->pos, $this->env->currentFileInfo, true));
-						$nodes[] = $this->NewObj1('Less_Tree_Paren',$r);
-					} elseif ($e) {
-						$nodes[] = $this->NewObj1('Less_Tree_Paren',$e);
+				if ( $this->matchChar( ')' ) ) {
+					if ( $p && $e ) {
+						$r = new Less_Tree_Declaration( $p, $e, null, null, $this->pos, $this->env->currentFileInfo, true );
+						$nodes[] = new Less_Tree_Paren( $r );
+					} elseif ( $e ) {
+						$nodes[] = new Less_Tree_Paren( $e );
 					} else {
 						return null;
 					}
-				} else
+				} else {
 					return null;
+				}
 			}
-		} while ($e);
+		} while ( $e );
 
-		if ($nodes) {
-			return $this->NewObj1('Less_Tree_Expression',$nodes);
+		if ( $nodes ) {
+			return new Less_Tree_Expression( $nodes );
 		}
 	}
 
 	private function parseMediaFeatures() {
-		$features = array();
+		$features = [];
 
-		do{
+		do {
 			$e = $this->parseMediaFeature();
-			if( $e ){
+			if ( $e ) {
 				$features[] = $e;
-				if (!$this->MatchChar(',')) break;
-			}else{
+				if ( !$this->matchChar( ',' ) ) {
+					break;
+				}
+			} else {
 				$e = $this->parseEntitiesVariable();
-				if( $e ){
+				if ( $e ) {
 					$features[] = $e;
-					if (!$this->MatchChar(',')) break;
+					if ( !$this->matchChar( ',' ) ) {
+						break;
+					}
 				}
 			}
-		} while ($e);
+		} while ( $e );
 
-		return $features ? $features : null;
+		return $features ?: null;
 	}
 
+	/**
+	 * @see less-2.5.3.js#parsers.media
+	 */
 	private function parseMedia() {
-		if( $this->MatchReg('/\\G@media/') ){
+		if ( $this->matchStr( '@media' ) ) {
+			$this->save();
+
 			$features = $this->parseMediaFeatures();
 			$rules = $this->parseBlock();
 
-			if( is_array($rules) ){
-				return $this->NewObj4('Less_Tree_Media',array( $rules, $features, $this->pos, $this->env->currentFileInfo));
+			if ( $rules === null ) {
+				$this->restore();
+				return;
 			}
+
+			$this->forget();
+			return new Less_Tree_Media( $rules, $features, $this->pos, $this->env->currentFileInfo );
 		}
 	}
 
-
-	//
-	// A CSS Directive
-	//
-	// @charset "utf-8";
-	//
-	private function parseDirective(){
-
-		if( !$this->PeekChar('@') ){
+	/**
+	 * A CSS AtRule like `@charset "utf-8";`
+	 *
+	 * @return Less_Tree_Import|Less_Tree_Media|Less_Tree_AtRule|null
+	 * @see less-3.13.1.js#parsers.atrule
+	 * @todo check feature parity with 3.13.1
+	 */
+	private function parseAtRule() {
+		if ( !$this->peekChar( '@' ) ) {
 			return;
 		}
 
@@ -2252,29 +2809,28 @@ class Less_Parser{
 		$hasIdentifier = false;
 		$hasExpression = false;
 		$hasUnknown = false;
+		$isRooted = true;
 
-
-		$value = $this->MatchFuncs(array('parseImport','parseMedia'));
-		if( $value ){
+		$value = $this->parseImport() ?? $this->parseMedia();
+		if ( $value ) {
 			return $value;
 		}
 
 		$this->save();
 
-		$name = $this->MatchReg('/\\G@[a-z-]+/');
+		$name = $this->matchReg( '/\\G@[a-z-]+/' );
 
-		if( !$name ) return;
-		$name = $name[0];
-
-
-		$nonVendorSpecificName = $name;
-		$pos = strpos($name,'-', 2);
-		if( $name[1] == '-' && $pos > 0 ){
-			$nonVendorSpecificName = "@" . substr($name, $pos + 1);
+		if ( !$name ) {
+			return;
 		}
 
+		$nonVendorSpecificName = $name;
+		$pos = strpos( $name, '-', 2 );
+		if ( $name[1] == '-' && $pos > 0 ) {
+			$nonVendorSpecificName = "@" . substr( $name, $pos + 1 );
+		}
 
-		switch( $nonVendorSpecificName ){
+		switch ( $nonVendorSpecificName ) {
 			/*
 			case "@font-face":
 			case "@viewport":
@@ -2295,8 +2851,12 @@ class Less_Parser{
 			case "@right-middle":
 			case "@right-bottom":
 			hasBlock = true;
+			isRooted = true;
 			break;
 			*/
+			case "@counter-style":
+				$hasIdentifier = true;
+				break;
 			case "@charset":
 				$hasIdentifier = true;
 				$hasBlock = false;
@@ -2310,42 +2870,54 @@ class Less_Parser{
 				break;
 			case "@host":
 			case "@page":
+				$hasUnknown = true;
+				break;
 			case "@document":
 			case "@supports":
+				$hasUnknown = true;
+				$isRooted = false;
+				break;
+			default:
+				// TODO: port other parts of https://github.com/less/less.js/commit/e3c13121dfdca48ba8fe26335cc12dd3f7948676
 				$hasUnknown = true;
 				break;
 		}
 
-		if( $hasIdentifier ){
-			$value = $this->parseEntity();
-			if( !$value ){
-				$this->error("expected " . $name . " identifier");
-			}
-		} else if( $hasExpression ){
-			$value = $this->parseExpression();
-			if( !$value ){
-				$this->error("expected " . $name. " expression");
-			}
-		} else if ($hasUnknown) {
+		$this->commentStore = [];
 
-			$value = $this->MatchReg('/\\G[^{;]+/');
-			if( $value ){
-				$value = $this->NewObj1('Less_Tree_Anonymous',trim($value[0]));
+		if ( $hasIdentifier ) {
+			$value = $this->parseEntity();
+			if ( !$value ) {
+				$this->Error( "expected " . $name . " identifier" );
+			}
+		} elseif ( $hasExpression ) {
+			$value = $this->parseExpression();
+			if ( !$value ) {
+				$this->Error( "expected " . $name . " expression" );
+			}
+		} elseif ( $hasUnknown ) {
+			$value = $this->parsePermissiveValue( [ '{', ';' ] );
+			$hasBlock = $this->input[$this->pos] === '{';
+			if ( !$value ) {
+				if ( !$hasBlock && $this->input[$this->pos] !== ';' ) {
+					$this->Error( $name . " rule is missing block or ending semi-colon" );
+				}
+			} elseif ( !$value->value ) {
+				$value = null;
 			}
 		}
 
-		if( $hasBlock ){
+		if ( $hasBlock ) {
 			$rules = $this->parseBlockRuleset();
 		}
 
-		if( $rules || (!$hasBlock && $value && $this->MatchChar(';'))) {
+		if ( $rules || ( !$hasBlock && $value && $this->matchChar( ';' ) ) ) {
 			$this->forget();
-			return $this->NewObj5('Less_Tree_Directive',array($name, $value, $rules, $index, $this->env->currentFileInfo));
+			return new Less_Tree_AtRule( $name, $value, $rules, $index, $isRooted, $this->env->currentFileInfo );
 		}
 
 		$this->restore();
 	}
-
 
 	//
 	// A Value is a comma-delimited list of Expressions
@@ -2355,120 +2927,119 @@ class Less_Parser{
 	// In a Rule, a Value represents everything after the `:`,
 	// and before the `;`.
 	//
-	private function parseValue(){
-		$expressions = array();
+	private function parseValue() {
+		$expressions = [];
+		$index = $this->pos;
 
-		do{
+		do {
 			$e = $this->parseExpression();
-			if( $e ){
+			if ( $e ) {
 				$expressions[] = $e;
-				if (! $this->MatchChar(',')) {
+				if ( !$this->matchChar( ',' ) ) {
 					break;
 				}
 			}
-		}while($e);
+		} while ( $e );
 
-		if( $expressions ){
-			return $this->NewObj1('Less_Tree_Value',$expressions);
+		if ( $expressions ) {
+			return new Less_Tree_Value( $expressions, $index );
 		}
 	}
 
-	private function parseImportant (){
-		if( $this->PeekChar('!') && $this->MatchReg('/\\G! *important/') ){
+	private function parseImportant() {
+		if ( $this->peekChar( '!' ) && $this->matchReg( '/\\G! *important/' ) ) {
 			return ' !important';
 		}
 	}
 
-	private function parseSub (){
-
-		if( $this->MatchChar('(') ){
+	private function parseSub() {
+		$this->save();
+		if ( $this->matchChar( '(' ) ) {
 			$a = $this->parseAddition();
-			if( $a ){
-				$this->expectChar(')');
-				return $this->NewObj2('Less_Tree_Expression',array( array($a), true) ); //instead of $e->parens = true so the value is cached
+			if ( $a && $this->matchChar( ')' ) ) {
+				$this->forget();
+				$e = new Less_Tree_Expression( [ $a ] );
+				$e->parens = true;
+				return $e;
 			}
 		}
+		$this->restore();
 	}
-
 
 	/**
 	 * Parses multiplication operation
 	 *
 	 * @return Less_Tree_Operation|null
+	 * @see less-3.13.1.js#parsers.multiplication
 	 */
-	function parseMultiplication(){
-
+	private function parseMultiplication() {
 		$return = $m = $this->parseOperand();
-		if( $return ){
-			while( true ){
-
+		if ( $return ) {
+			while ( true ) {
 				$isSpaced = $this->isWhitespace( -1 );
 
-				if( $this->PeekReg('/\\G\/[*\/]/') ){
+				if ( $this->peekReg( '/\\G\/[*\/]/' ) ) {
 					break;
 				}
+				$this->save();
 
-				$op = $this->MatchChar('/');
-				if( !$op ){
-					$op = $this->MatchChar('*');
-					if( !$op ){
-						break;
-					}
+				$op = $this->matchChar( '/' ) ?? $this->matchChar( '*' ) ?? $this->matchStr( './' );
+				if ( !$op ) {
+					$this->forget();
+					break;
 				}
 
 				$a = $this->parseOperand();
 
-				if(!$a) { break; }
+				if ( !$a ) {
+					$this->restore();
+					break;
+				}
+				$this->forget();
 
 				$m->parensInOp = true;
 				$a->parensInOp = true;
-				$return = $this->NewObj3('Less_Tree_Operation',array( $op, array( $return, $a ), $isSpaced) );
+				$return = new Less_Tree_Operation( $op, [ $return, $a ], $isSpaced );
 			}
 		}
 		return $return;
-
 	}
-
 
 	/**
 	 * Parses an addition operation
 	 *
 	 * @return Less_Tree_Operation|null
 	 */
-	private function parseAddition (){
-
+	private function parseAddition() {
 		$return = $m = $this->parseMultiplication();
-		if( $return ){
-			while( true ){
+		if ( $return ) {
+			while ( true ) {
 
 				$isSpaced = $this->isWhitespace( -1 );
 
-				$op = $this->MatchReg('/\\G[-+]\s+/');
-				if( $op ){
-					$op = $op[0];
-				}else{
-					if( !$isSpaced ){
-						$op = $this->match(array('#+','#-'));
+				$op = $this->matchReg( '/\\G[-+]\s+/' );
+				if ( !$op ) {
+					if ( !$isSpaced ) {
+						$op = $this->matchChar( '+' ) ?? $this->matchChar( '-' );
 					}
-					if( !$op ){
+					if ( !$op ) {
 						break;
 					}
 				}
 
 				$a = $this->parseMultiplication();
-				if( !$a ){
+				if ( !$a ) {
 					break;
 				}
 
 				$m->parensInOp = true;
 				$a->parensInOp = true;
-				$return = $this->NewObj3('Less_Tree_Operation',array($op, array($return, $a), $isSpaced));
+				$return = new Less_Tree_Operation( $op, [ $return, $a ], $isSpaced );
 			}
 		}
 
 		return $return;
 	}
-
 
 	/**
 	 * Parses the conditions
@@ -2477,47 +3048,146 @@ class Less_Parser{
 	 */
 	private function parseConditions() {
 		$index = $this->pos;
-		$return = $a = $this->parseCondition();
-		if( $a ){
-			while( true ){
-				if( !$this->PeekReg('/\\G,\s*(not\s*)?\(/') ||  !$this->MatchChar(',') ){
+		$return = $a = $this->parseCondition( true );
+		if ( $a ) {
+			while ( true ) {
+				if ( !$this->peekReg( '/\\G,\s*(not\s*)?\(/' ) || !$this->matchChar( ',' ) ) {
 					break;
 				}
-				$b = $this->parseCondition();
-				if( !$b ){
+				$b = $this->parseCondition( true );
+				if ( !$b ) {
 					break;
 				}
 
-				$return = $this->NewObj4('Less_Tree_Condition',array('or', $return, $b, $index));
+				$return = new Less_Tree_Condition( 'or', $return, $b, $index );
 			}
 			return $return;
 		}
 	}
 
-	private function parseCondition() {
+	/**
+	 * @see less-3.13.1.js#parsers.condition
+	 */
+	private function parseCondition( $needsParens = false ) {
+		$result = $this->parseConditionAnd( $needsParens );
+		if ( !$result ) {
+			return null;
+		}
+
+		if ( $this->matchStr( 'or' ) ) {
+			$next = $this->parseCondition( $needsParens );
+			if ( $next ) {
+				$result = new Less_Tree_Condition( 'or', $result, $next );
+			} else {
+				return null;
+			}
+		}
+		return $result;
+	}
+
+	/**
+	 * @see less-3.13.1.js#Parser.conditionAnd
+	 */
+	public function parseConditionAnd( $needsParens ) {
+		// NOTE: Simplified inline equivalent of insideCondition()
+		$cond = $this->negatedCondition( $needsParens ) ?? $this->parenthesisCondition( $needsParens );
+		if ( !$cond && !$needsParens ) {
+			$cond = $this->atomicCondition();
+		}
+
+		if ( $this->matchStr( 'and' ) ) {
+			$next = $this->parseConditionAnd( $needsParens );
+			if ( $next ) {
+				$cond = new Less_Tree_Condition( 'and', $cond, $next );
+			} else {
+				return;
+			}
+		}
+		return $cond;
+	}
+
+	/**
+	 * @see less-3.13.1.js#Parser.negatedCondition
+	 */
+	public function negatedCondition( $needsParens ) {
+		if ( $this->matchStr( 'not' ) ) {
+			$result = $this->parenthesisCondition( $needsParens );
+			if ( $result ) {
+				$result->negate = !$result->negate;
+			}
+			return $result;
+		}
+	}
+
+	/**
+	 * @see less-3.13.1.js#Parser.parenthesisCondition
+	 */
+	public function parenthesisCondition( $needsParens ) {
+		$tryConditionFollowedByParenthesis = function () use ( $needsParens ) {
+			$this->save();
+			$body = $this->parseCondition( $needsParens );
+			if ( !$body ) {
+				$this->restore();
+				return;
+			}
+			if ( !$this->matchChar( ')' ) ) {
+				$this->restore();
+				return;
+			}
+			$this->forget();
+			return $body;
+		};
+
+		$this->save();
+		if ( !$this->matchChar( '(' ) ) {
+			$this->restore();
+			return;
+		}
+		$body = $tryConditionFollowedByParenthesis();
+		if ( $body ) {
+			$this->forget();
+			return $body;
+		}
+		$body = $this->atomicCondition();
+		if ( !$body ) {
+			$this->restore();
+			return;
+		}
+		if ( !$this->matchChar( ')' ) ) {
+			$this->restore();
+		}
+
+		$this->forget();
+		return $body;
+	}
+
+	/**
+	 * @see less-3.13.1.js#Parser.atomicCondition
+	 */
+	public function atomicCondition() {
 		$index = $this->pos;
-		$negate = false;
-		$c = null;
+		$a = $this->parseAddition()
+			?? $this->parseEntitiesKeyword()
+			?? $this->parseEntitiesQuoted()
+			?? $this->parseEntitiesMixinLookup();
 
-		if ($this->MatchReg('/\\Gnot/')) $negate = true;
-		$this->expectChar('(');
-		$a = $this->MatchFuncs(array('parseAddition','parseEntitiesKeyword','parseEntitiesQuoted'));
-
-		if( $a ){
-			$op = $this->MatchReg('/\\G(?:>=|<=|=<|[<=>])/');
-			if( $op ){
-				$b = $this->MatchFuncs(array('parseAddition','parseEntitiesKeyword','parseEntitiesQuoted'));
-				if( $b ){
-					$c = $this->NewObj5('Less_Tree_Condition',array($op[0], $a, $b, $index, $negate));
+		if ( $a ) {
+			$op = $this->matchReg( '/\\G(?:>=|<=|=<|[<=>])/' );
+			if ( $op ) {
+				$b = $this->parseAddition()
+					?? $this->parseEntitiesKeyword()
+					?? $this->parseEntitiesQuoted()
+					?? $this->parseEntitiesMixinLookup();
+				if ( $b ) {
+					$c = new Less_Tree_Condition( $op, $a, $b, $index, false );
 				} else {
-					$this->Error('Unexpected expression');
+					$this->Error( 'Unexpected expression' );
 				}
 			} else {
-				$k = $this->NewObj1('Less_Tree_Keyword','true');
-				$c = $this->NewObj5('Less_Tree_Condition',array('=', $a, $k, $index, $negate));
+				$k = new Less_Tree_Keyword( 'true' );
+				$c = new Less_Tree_Condition( '=', $a, $k, $index, false );
 			}
-			$this->expectChar(')');
-			return $this->MatchReg('/\\Gand/') ? $this->NewObj3('Less_Tree_Condition',array('and', $c, $this->parseCondition())) : $c;
+			return $c;
 		}
 	}
 
@@ -2525,61 +3195,75 @@ class Less_Parser{
 	 * An operand is anything that can be part of an operation,
 	 * such as a Color, or a Variable
 	 *
+	 * @see less-3.13.1.js#parsers.operand
 	 */
-	private function parseOperand (){
-
+	private function parseOperand() {
 		$negate = false;
-		$offset = $this->pos+1;
-		if( $offset >= $this->input_len ){
+		$offset = $this->pos + 1;
+		if ( $offset >= $this->input_len ) {
 			return;
 		}
 		$char = $this->input[$offset];
-		if( $char === '@' || $char === '(' ){
-			$negate = $this->MatchChar('-');
+
+		if ( $char === '@' || $char === '(' || $char === '$' ) {
+			$negate = $this->matchChar( '-' );
 		}
 
-		$o = $this->MatchFuncs(array('parseSub','parseEntitiesDimension','parseEntitiesColor','parseEntitiesVariable','parseEntitiesCall'));
+		$o = $this->parseSub()
+			?? $this->parseEntitiesDimension()
+			?? $this->parseEntitiesColor()
+			?? $this->parseEntitiesVariable()
+			?? $this->parseEntitiesProperty()
+			?? $this->parseEntitiesCall()
+			?? $this->parseEntitiesQuoted( true )
+			// TODO: from less-3.13.1.js missing entities.colorKeyword()
+			?? $this->parseEntitiesMixinLookup();
 
-		if( $negate ){
+		if ( $negate ) {
 			$o->parensInOp = true;
-			$o = $this->NewObj1('Less_Tree_Negative',$o);
+			$o = new Less_Tree_Negative( $o );
 		}
 
 		return $o;
 	}
 
-
 	/**
 	 * Expressions either represent mathematical operations,
 	 * or white-space delimited Entities.
 	 *
-	 *	 1px solid black
-	 *	 @var * 2
-	 *
 	 * @return Less_Tree_Expression|null
+	 * @see less-3.13.1.js#parsers.expression
 	 */
-	private function parseExpression (){
-		$entities = array();
+	private function parseExpression() {
+		$entities = [];
+		$index = $this->pos;
 
-		do{
-			$e = $this->MatchFuncs(array('parseAddition','parseEntity'));
-			if( $e ){
+		do {
+			$e = $this->parseComment();
+			if ( $e ) {
+				$entities[] = $e;
+				continue;
+			}
+			$e = $this->parseAddition() ?? $this->parseEntity();
+			if ( $e instanceof Less_Tree_Comment ) {
+				$e = null;
+			}
+			if ( $e ) {
 				$entities[] = $e;
 				// operations do not allow keyword "/" dimension (e.g. small/20px) so we support that here
-				if( !$this->PeekReg('/\\G\/[\/*]/') ){
-					$delim = $this->MatchChar('/');
-					if( $delim ){
-						$entities[] = $this->NewObj1('Less_Tree_Anonymous',$delim);
+				if ( !$this->peekReg( '/\\G\/[\/*]/' ) ) {
+					$delim = $this->matchChar( '/' );
+					if ( $delim ) {
+						$entities[] = new Less_Tree_Anonymous( $delim, $index );
 					}
 				}
 			}
-		}while($e);
+		} while ( $e );
 
-		if( $entities ){
-			return $this->NewObj1('Less_Tree_Expression',$entities);
+		if ( $entities ) {
+			return new Less_Tree_Expression( $entities );
 		}
 	}
-
 
 	/**
 	 * Parse a property
@@ -2587,230 +3271,128 @@ class Less_Parser{
 	 *
 	 * @return string
 	 */
-	private function parseProperty (){
-		$name = $this->MatchReg('/\\G(\*?-?[_a-zA-Z0-9-]+)\s*:/');
-		if( $name ){
+	private function parseProperty() {
+		$name = $this->matchReg( '/\\G(\*?-?[_a-zA-Z0-9-]+)\s*:/' );
+		if ( $name ) {
 			return $name[1];
 		}
 	}
-
 
 	/**
 	 * Parse a rule property
 	 * eg: 'color', 'width', 'height', etc
 	 *
-	 * @return string
+	 * @return array<Less_Tree_Keyword|Less_Tree_Variable>
+	 * @see less-3.13.1.js#parsers.ruleProperty
 	 */
-	private function parseRuleProperty(){
-		$offset = $this->pos;
-		$name = array();
-		$index = array();
-		$length = 0;
+	private function parseRuleProperty() {
+		$name = [];
+		$index = [];
 
+		$this->save();
 
-		$this->rulePropertyMatch('/\\G(\*?)/', $offset, $length, $index, $name );
-		while( $this->rulePropertyMatch('/\\G((?:[\w-]+)|(?:@\{[\w-]+\}))/', $offset, $length, $index, $name )); // !
-
-		if( (count($name) > 1) && $this->rulePropertyMatch('/\\G\s*((?:\+_|\+)?)\s*:/', $offset, $length, $index, $name) ){
-			// at last, we have the complete match now. move forward,
-			// convert name particles to tree objects and return:
-			$this->skipWhitespace($length);
-
-			if( $name[0] === '' ){
-				array_shift($name);
-				array_shift($index);
-			}
-			foreach($name as $k => $s ){
-				if( !$s || $s[0] !== '@' ){
-					$name[$k] = $this->NewObj1('Less_Tree_Keyword',$s);
-				}else{
-					$name[$k] = $this->NewObj3('Less_Tree_Variable',array('@' . substr($s,2,-1), $index[$k], $this->env->currentFileInfo));
-				}
-			}
+		$simpleProperty = $this->matchReg( '/\\G([_a-zA-Z0-9-]+)\s*:/' );
+		if ( $simpleProperty ) {
+			$name[] = new Less_Tree_Keyword( $simpleProperty[1] );
+			$this->forget();
 			return $name;
 		}
 
+		$this->rulePropertyMatch( '/\\G(\*?)/', $index, $name );
 
+		// Consume!
+		// @phan-suppress-next-line PhanPluginEmptyStatementWhileLoop
+		while ( $this->rulePropertyMatch( '/\\G((?:[\w-]+)|(?:[@\$]\{[\w-]+\}))/', $index, $name
+		) );
+
+		if ( ( count( $name ) > 1 ) && $this->rulePropertyMatch( '/\\G((?:\+_|\+)?)\s*:/', $index, $name ) ) {
+			$this->forget();
+
+			// at last, we have the complete match now. move forward,
+			// convert name particles to tree objects and return:
+			if ( $name[0] === '' ) {
+				array_shift( $name );
+				array_shift( $index );
+			}
+			foreach ( $name as $k => $s ) {
+				$firstChar = $s[0] ?? '';
+				$name[$k] = ( $firstChar !== '@' && $firstChar !== '$' ) ?
+					new Less_Tree_Keyword( $s ) :
+					( $s[0] === '@'
+						? new Less_Tree_Variable( '@' . substr( $s, 2, -1 ), $index[$k], $this->env->currentFileInfo )
+						: new Less_Tree_Property( '$' . substr( $s, 2, -1 ), $index[$k], $this->env->currentFileInfo )
+					);
+			}
+			return $name;
+		} else {
+			$this->restore();
+		}
 	}
 
-	private function rulePropertyMatch( $re, &$offset, &$length,  &$index, &$name ){
-		preg_match($re, $this->input, $a, 0, $offset);
-		if( $a ){
-			$index[] = $this->pos + $length;
-			$length += strlen($a[0]);
-			$offset += strlen($a[0]);
-			$name[] = $a[1];
+	private function rulePropertyMatch( $re, &$index, &$name ) {
+		$i = $this->pos;
+		$chunk = $this->matchReg( $re );
+		if ( $chunk ) {
+			$index[] = $i;
+			$name[] = $chunk[1];
 			return true;
 		}
 	}
 
-	public static function serializeVars( $vars ){
+	public static function serializeVars( $vars ) {
 		$s = '';
 
-		foreach($vars as $name => $value){
-			$s .= (($name[0] === '@') ? '' : '@') . $name .': '. $value . ((substr($value,-1) === ';') ? '' : ';');
+		foreach ( $vars as $name => $value ) {
+			if ( strval( $value ) === "" ) {
+				$value = '~""';
+			}
+			$s .= ( str_starts_with( $name, '@' ) ? '' : '@' ) . $name . ': ' . $value . ( str_ends_with( $value, ';' ) ? '' : ';' );
 		}
 
 		return $s;
 	}
 
-
-	/**
-	 * Some versions of php have trouble with method_exists($a,$b) if $a is not an object
-	 *
-	 * @param string $b
-	 */
-	public static function is_method($a,$b){
-		return is_object($a) && method_exists($a,$b);
-	}
-
-
 	/**
 	 * Round numbers similarly to javascript
 	 * eg: 1.499999 to 1 instead of 2
 	 *
+	 * @internal For internal use only
 	 */
-	public static function round($i, $precision = 0){
+	public static function round( $input, $precision = 0 ) {
+		$precision = pow( 10, $precision );
+		$i = $input * $precision;
 
-		$precision = pow(10,$precision);
-		$i = $i*$precision;
-
-		$ceil = ceil($i);
-		$floor = floor($i);
-		if( ($ceil - $i) <= ($i - $floor) ){
-			return $ceil/$precision;
-		}else{
-			return $floor/$precision;
+		$ceil = ceil( $i );
+		$floor = floor( $i );
+		if ( ( $ceil - $i ) <= ( $i - $floor ) ) {
+			return $ceil / $precision;
+		} else {
+			return $floor / $precision;
 		}
 	}
 
-
-	/**
-	 * Create Less_Tree_* objects and optionally generate a cache string
-	 *
-	 * @return mixed
-	 */
-	public function NewObj0($class){
-		$obj = new $class();
-		if( $this->CacheEnabled() ){
-			$obj->cache_string = ' new '.$class.'()';
-		}
-		return $obj;
+	/** @return never */
+	public function Error( $msg ) {
+		throw new Less_Exception_Parser( $msg, null, $this->furthest, $this->env->currentFileInfo );
 	}
 
-	public function NewObj1($class, $arg){
-		$obj = new $class( $arg );
-		if( $this->CacheEnabled() ){
-			$obj->cache_string = ' new '.$class.'('.Less_Parser::ArgString($arg).')';
-		}
-		return $obj;
+	public static function WinPath( $path ) {
+		return str_replace( '\\', '/', $path );
 	}
 
-	public function NewObj2($class, $args){
-		$obj = new $class( $args[0], $args[1] );
-		if( $this->CacheEnabled() ){
-			$this->ObjCache( $obj, $class, $args);
-		}
-		return $obj;
-	}
-
-	public function NewObj3($class, $args){
-		$obj = new $class( $args[0], $args[1], $args[2] );
-		if( $this->CacheEnabled() ){
-			$this->ObjCache( $obj, $class, $args);
-		}
-		return $obj;
-	}
-
-	public function NewObj4($class, $args){
-		$obj = new $class( $args[0], $args[1], $args[2], $args[3] );
-		if( $this->CacheEnabled() ){
-			$this->ObjCache( $obj, $class, $args);
-		}
-		return $obj;
-	}
-
-	public function NewObj5($class, $args){
-		$obj = new $class( $args[0], $args[1], $args[2], $args[3], $args[4] );
-		if( $this->CacheEnabled() ){
-			$this->ObjCache( $obj, $class, $args);
-		}
-		return $obj;
-	}
-
-	public function NewObj6($class, $args){
-		$obj = new $class( $args[0], $args[1], $args[2], $args[3], $args[4], $args[5] );
-		if( $this->CacheEnabled() ){
-			$this->ObjCache( $obj, $class, $args);
-		}
-		return $obj;
-	}
-
-	public function NewObj7($class, $args){
-		$obj = new $class( $args[0], $args[1], $args[2], $args[3], $args[4], $args[5], $args[6] );
-		if( $this->CacheEnabled() ){
-			$this->ObjCache( $obj, $class, $args);
-		}
-		return $obj;
-	}
-
-	//caching
-	public function ObjCache($obj, $class, $args=array()){
-		$obj->cache_string = ' new '.$class.'('. self::ArgCache($args).')';
-	}
-
-	public function ArgCache($args){
-		return implode(',',array_map( array('Less_Parser','ArgString'),$args));
-	}
-
-
-	/**
-	 * Convert an argument to a string for use in the parser cache
-	 *
-	 * @return string
-	 */
-	public static function ArgString($arg){
-
-		$type = gettype($arg);
-
-		if( $type === 'object'){
-			$string = $arg->cache_string;
-			unset($arg->cache_string);
-			return $string;
-
-		}elseif( $type === 'array' ){
-			$string = ' Array(';
-			foreach($arg as $k => $a){
-				$string .= var_export($k,true).' => '.self::ArgString($a).',';
-			}
-			return $string . ')';
-		}
-
-		return var_export($arg,true);
-	}
-
-	public function Error($msg){
-		throw new Less_Exception_Parser($msg, null, $this->furthest, $this->env->currentFileInfo);
-	}
-
-	public static function WinPath($path){
-		return str_replace('\\', '/', $path);
-	}
-
-	public static function AbsPath($path, $winPath = false){
-		if (strpos($path, '//') !== false && preg_match('_^(https?:)?//\\w+(\\.\\w+)+/\\w+_i', $path)) {
+	public static function AbsPath( $path, $winPath = false ) {
+		if ( str_contains( $path, '//' ) && preg_match( '/^(https?:)?\/\//i', $path ) ) {
 			return $winPath ? '' : false;
 		} else {
-			$path = realpath($path);
-			if ($winPath) {
-				$path = self::WinPath($path);
+			$path = realpath( $path );
+			if ( $winPath ) {
+				$path = self::WinPath( $path );
 			}
 			return $path;
 		}
 	}
 
-	public function CacheEnabled(){
-		return (Less_Parser::$options['cache_method'] && (Less_Cache::$cache_dir || (Less_Parser::$options['cache_method'] == 'callback')));
+	public function CacheEnabled() {
+		return ( self::$options['cache_incremental'] && self::$options['cache_method'] && self::$options['cache_dir'] );
 	}
-
 }

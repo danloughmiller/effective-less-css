@@ -1,52 +1,50 @@
 <?php
-
 /**
- * Attribute
- *
- * @package Less
- * @subpackage tree
+ * @private
+ * @see less-2.5.3.js#Attribute.prototype
  */
-class Less_Tree_Attribute extends Less_Tree{
-
+class Less_Tree_Attribute extends Less_Tree implements Less_Tree_HasValueProperty {
+	/** @var string|Less_Tree */
 	public $key;
+	/** @var null|string */
 	public $op;
+	/** @var null|string|Less_Tree */
 	public $value;
-	public $type = 'Attribute';
 
-    public function __construct($key, $op, $value){
+	/**
+	 * @param string|Less_Tree $key
+	 * @param null|string $op
+	 * @param null|string|Less_Tree $value
+	 */
+	public function __construct( $key, $op, $value ) {
 		$this->key = $key;
 		$this->op = $op;
 		$this->value = $value;
 	}
 
-    public function compile($env){
-
-		$key_obj = is_object($this->key);
-		$val_obj = is_object($this->value);
-
-		if( !$key_obj && !$val_obj ){
+	public function compile( $env ) {
+		// Optimization: Avoid object churn for the common case.
+		// Attributes are very common in CSS/LESS input, but rarely involve dynamic values.
+		if ( !$this->key instanceof Less_Tree && !$this->value instanceof Less_Tree ) {
 			return $this;
 		}
 
-		return new Less_Tree_Attribute(
-			$key_obj ? $this->key->compile($env) : $this->key ,
+		return new self(
+			$this->key instanceof Less_Tree ? $this->key->compile( $env ) : $this->key,
 			$this->op,
-			$val_obj ? $this->value->compile($env) : $this->value);
+			$this->value instanceof Less_Tree ? $this->value->compile( $env ) : $this->value );
 	}
 
-    /**
-     * @see Less_Tree::genCSS
-     */
-    public function genCSS( $output ){
+	public function genCSS( $output ) {
 		$output->add( $this->toCSS() );
 	}
 
-    public function toCSS(){
+	public function toCSS() {
 		$value = $this->key;
 
-		if( $this->op ){
+		if ( $this->op ) {
 			$value .= $this->op;
-			$value .= (is_object($this->value) ? $this->value->toCSS() : $this->value);
+			$value .= ( $this->value instanceof Less_Tree ? $this->value->toCSS() : $this->value );
 		}
 
 		return '[' . $value . ']';
