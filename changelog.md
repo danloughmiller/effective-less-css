@@ -1,5 +1,6 @@
 #2.0.1
 - Fixed saving failing with a 403 after updating when the browser or a CDN still served the 1.x editor script
+- The editor scripts are now only loaded on the Effective LessCSS page, so Ace no longer interferes with other plugins' admin scripts
 
 #2.0.0
 - Security: saving now requires a logged-in administrator and a valid nonce; the unauthenticated AJAX save endpoint has been removed

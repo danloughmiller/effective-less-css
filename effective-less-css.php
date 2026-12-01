@@ -71,8 +71,11 @@ class EffectiveLessCSSPlugin extends EffectiveLessCSS\EffectivePlugin
 
     }
 
-    function onEnqueueAdminScripts()
+    function onEnqueueAdminScripts($hook = '')
     {
+        if ($hook !== 'appearance_page_effective-less-css')
+            return;
+
         wp_enqueue_script( 'ace', EFFECTIVE_LESS_CSS_URL . '/vendor/ajaxorg/src-min/ace.js', array(), 1.0);
         wp_enqueue_script( 'effective-less-js', EFFECTIVE_LESS_CSS_URL . '/assets/effective-less.js', array('ace'), filemtime(__DIR__ . '/assets/effective-less.js'), true);
         wp_enqueue_style( 'effective-less-css', EFFECTIVE_LESS_CSS_URL . '/assets/effective-less.css');
