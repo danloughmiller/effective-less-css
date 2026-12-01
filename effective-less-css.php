@@ -3,7 +3,7 @@
 Plugin Name: Effective LessCSS
 Plugin URI: 
 Description: 
-Version: 2.0.0
+Version: 2.0.1
 Requires PHP: 8.1
 Author: Daniel Loughmiller / Effect Web Agency
 Author URI: 
@@ -74,7 +74,7 @@ class EffectiveLessCSSPlugin extends EffectiveLessCSS\EffectivePlugin
     function onEnqueueAdminScripts()
     {
         wp_enqueue_script( 'ace', EFFECTIVE_LESS_CSS_URL . '/vendor/ajaxorg/src-min/ace.js', array(), 1.0);
-        wp_enqueue_script( 'effective-less-js', EFFECTIVE_LESS_CSS_URL . '/assets/effective-less.js', array('ace'), 1.0, true);
+        wp_enqueue_script( 'effective-less-js', EFFECTIVE_LESS_CSS_URL . '/assets/effective-less.js', array('ace'), filemtime(__DIR__ . '/assets/effective-less.js'), true);
         wp_enqueue_style( 'effective-less-css', EFFECTIVE_LESS_CSS_URL . '/assets/effective-less.css');
 
         wp_localize_script('effective-less-js', 'elessjs', array( 'ajax_url' => admin_url( 'admin-ajax.php' )));
